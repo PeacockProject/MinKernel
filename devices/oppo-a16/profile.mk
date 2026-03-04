@@ -18,3 +18,8 @@ PHOENIX_UFS_OFFSET := 0x456000
 PHOENIX_EMMC_OFFSET := 0x440000
 PHOENIX_RECORD_MAGIC := kernelog
 BCB_PARA_LBA := 202816
+
+# Preferred panel identifier for device-scoped display init.
+# The boot tag string is stale on this device; the real recovery kernel binds
+# ilt7807s_hlt_jelly_hdp_dsi_vdo_lcm.
+LCM_BOOT_NAME := ilt7807s_hlt_jelly_hdp_dsi_vdo_lcm

@@ -1,4 +1,7 @@
 #include <stdint.h>
+#include "mtk_panel.h"
+#include "mtk_display.h"
+#include "mtk_i2c.h"
 
 #define FDT_MAGIC 0xd00dfeedU
 #define FDT_BEGIN_NODE 1U
@@ -106,8 +109,14 @@ typedef struct {
 #define MK_DEVICE_BCB_PARA_LBA 0ULL
 #endif
 
+#ifndef MK_DEVICE_LCM_BOOT_NAME
+#define MK_DEVICE_LCM_BOOT_NAME ((const char *) 0)
+#endif
+
 static uint64_t g_wdt_base;
 static int g_wdt_active;
+
+static void uart_puts_all(const char *s);
 
 static uint32_t be32_read(const uint8_t *p)
 {
@@ -187,6 +196,54 @@ static int value_has_string(const uint8_t *buf, uint32_t len, const char *needle
 		i += l + 1;
 	}
 	return 0;
+}
+
+static void uart_put_display_status(mk_stage0_display_status_t status)
+{
+	switch (status) {
+	case MK_STAGE0_DISPLAY_NOT_NEEDED:
+		uart_puts_all("already-inited");
+		return;
+	case MK_STAGE0_DISPLAY_READY:
+		uart_puts_all("ready");
+		return;
+	case MK_STAGE0_DISPLAY_PENDING:
+		uart_puts_all("pending");
+		return;
+	case MK_STAGE0_DISPLAY_UNSUPPORTED:
+		uart_puts_all("unsupported");
+		return;
+	case MK_STAGE0_DISPLAY_BAD_STATE:
+		uart_puts_all("bad-state");
+		return;
+	default:
+		uart_puts_all("unknown");
+		return;
+	}
+}
+
+static void uart_put_display_fail_stage(mk_stage0_display_fail_stage_t stage)
+{
+	switch (stage) {
+	case MK_STAGE0_DISPLAY_FAIL_NONE:
+		uart_puts_all("none");
+		return;
+	case MK_STAGE0_DISPLAY_FAIL_HOST_INIT:
+		uart_puts_all("host-init");
+		return;
+	case MK_STAGE0_DISPLAY_FAIL_INIT_TABLE:
+		uart_puts_all("init-table");
+		return;
+	case MK_STAGE0_DISPLAY_FAIL_POST_BRIGHTNESS:
+		uart_puts_all("post-brightness");
+		return;
+	case MK_STAGE0_DISPLAY_FAIL_BIAS_I2C:
+		uart_puts_all("bias-i2c");
+		return;
+	default:
+		uart_puts_all("unknown");
+		return;
+	}
 }
 
 static int fdt_find_chosen_prop(const void *fdt, const char *prop_name,
@@ -344,6 +401,48 @@ static uint32_t bpp_from_format(const char *fmt)
 		return 2;
 	}
 	return 4;
+}
+
+static uint32_t align_up_u32(uint32_t value, uint32_t align)
+{
+	if (align == 0U) {
+		return value;
+	}
+	return (value + align - 1U) & ~(align - 1U);
+}
+
+static uint32_t dcache_line_size(void)
+{
+	uint64_t ctr_el0;
+	uint32_t words;
+
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr_el0));
+	words = 4U << (uint32_t) ((ctr_el0 >> 16) & 0xfU);
+	if (words == 0) {
+		return 64U;
+	}
+	return words;
+}
+
+static void clean_dcache_range(uintptr_t start, uint64_t len)
+{
+	uint32_t line;
+	uintptr_t p;
+	uintptr_t end;
+
+	if (len == 0) {
+		return;
+	}
+
+	line = dcache_line_size();
+	p = start & ~((uintptr_t) line - 1U);
+	end = start + (uintptr_t) len;
+
+	for (; p < end; p += line) {
+		__asm__ volatile("dc cvac, %0" : : "r"(p) : "memory");
+	}
+	__asm__ volatile("dsb sy");
+	__asm__ volatile("isb");
 }
 
 static void parse_reg(const uint8_t *buf, uint32_t len, simplefb_info_t *info)
@@ -967,9 +1066,42 @@ static void parse_simplefb_from_fdt(const void *fdt, simplefb_info_t *info)
 	}
 }
 
-static void draw_pattern(const simplefb_info_t *info)
+static void parse_videolfb_from_chosen(const void *fdt, simplefb_info_t *info)
+{
+	uint64_t fb_hi;
+	uint64_t fb_lo;
+	uint64_t fb_size;
+
+	if (info == 0 || info->addr != 0) {
+		return;
+	}
+
+	fb_hi = 0;
+	fb_lo = 0;
+	fb_size = 0;
+
+	(void) fdt_find_chosen_u64(fdt, "atag,videolfb-fb_base_h", &fb_hi);
+	(void) fdt_find_chosen_u64(fdt, "atag,videolfb-fb_base_l", &fb_lo);
+	(void) fdt_find_chosen_u64(fdt, "atag,videolfb-vramSize", &fb_size);
+
+	if (fb_lo == 0 || fb_size == 0) {
+		return;
+	}
+
+	info->addr = (fb_hi << 32) | (fb_lo & 0xffffffffULL);
+	info->size = fb_size;
+}
+
+static void draw_pattern(const simplefb_info_t *info,
+			 uint32_t fallback_width,
+			 uint32_t fallback_height,
+			 uint32_t fallback_align)
 {
 	volatile uint8_t *fb;
+	volatile uint32_t *fb32;
+	uint64_t frame_bytes;
+	uint64_t pages_to_paint;
+	uint64_t page;
 	uint32_t bpp;
 	uint32_t x;
 	uint32_t y;
@@ -981,42 +1113,87 @@ static void draw_pattern(const simplefb_info_t *info)
 		return;
 	}
 
+	fb = (volatile uint8_t *) (uintptr_t) info->addr;
+	fb32 = (volatile uint32_t *) (uintptr_t) info->addr;
 	bpp = bpp_from_format(info->format);
 	w = info->width;
 	h = info->height;
 	stride = info->stride;
+	if ((w == 0U || h == 0U) && fallback_width != 0U && fallback_height != 0U) {
+		w = fallback_width;
+		h = fallback_height;
+		if (stride == 0U) {
+			stride = align_up_u32(w, fallback_align) * 4U;
+		}
+	}
 	if (w == 0 || h == 0) {
+		uint64_t i;
+		uint64_t words = info->size / 4U;
+		if (words == 0U) {
+			return;
+		}
+		for (i = 0; i < words; i++) {
+			fb32[i] = 0xffffffffU;
+		}
+		clean_dcache_range((uintptr_t) fb32, words * 4U);
 		return;
 	}
 	if (stride == 0) {
 		stride = w * bpp;
 	}
+	frame_bytes = (uint64_t) stride * (uint64_t) h;
+	pages_to_paint = 1U;
+	if (frame_bytes != 0U && info->size >= frame_bytes) {
+		pages_to_paint = info->size / frame_bytes;
+		if (pages_to_paint == 0U) {
+			pages_to_paint = 1U;
+		}
+		if (pages_to_paint > 6U) {
+			pages_to_paint = 6U;
+		}
+	}
+	if (bpp == 4U && fallback_width != 0U && fallback_height != 0U &&
+	    w == fallback_width && h == fallback_height) {
+		uint32_t color = 0xff00ffffU; /* bright cyan, same on every page */
+		for (page = 0; page < pages_to_paint; page++) {
+			volatile uint8_t *page_fb = fb + (page * frame_bytes);
+			for (y = 0; y < h; y++) {
+				volatile uint32_t *line32 =
+					(volatile uint32_t *) (page_fb + ((uint64_t) y * stride));
+				for (x = 0; x < w; x++) {
+					line32[x] = color;
+				}
+			}
+		}
+		clean_dcache_range((uintptr_t) fb, frame_bytes * pages_to_paint);
+		return;
+	}
 
-	fb = (volatile uint8_t *) (uintptr_t) info->addr;
-
-	for (y = 0; y < h; y++) {
-		volatile uint8_t *line = fb + (uint64_t) y * (uint64_t) stride;
-		for (x = 0; x < w; x++) {
-			if (bpp == 2) {
-				uint16_t c = (x < 8 || y < 8 || x > w - 9 || y > h - 9) ? 0xffffU : 0x07e0U;
-				volatile uint16_t *p16 = (volatile uint16_t *) (line + x * 2U);
-				*p16 = c;
-			} else {
-				volatile uint8_t *p32 = line + x * 4U;
-				uint8_t r = (x < 8 || y < 8 || x > w - 9 || y > h - 9) ? 0xffU : (uint8_t) (x & 0xffU);
-				uint8_t g = (uint8_t) (y & 0xffU);
-				uint8_t b = 0x40U;
-				/* B,G,R,A write works for common x8r8g8b8/a8r8g8b8 paths. */
-				p32[0] = b;
-				p32[1] = g;
-				p32[2] = r;
-				p32[3] = 0xffU;
+	for (page = 0; page < pages_to_paint; page++) {
+		volatile uint8_t *page_fb = fb + (page * frame_bytes);
+		for (y = 0; y < h; y++) {
+			volatile uint8_t *line = page_fb + (uint64_t) y * (uint64_t) stride;
+			for (x = 0; x < w; x++) {
+				if (bpp == 2) {
+					uint16_t c = (x < 8 || y < 8 || x > w - 9 || y > h - 9) ? 0xffffU : 0x07e0U;
+					volatile uint16_t *p16 = (volatile uint16_t *) (line + x * 2U);
+					*p16 = c;
+				} else {
+					volatile uint8_t *p32 = line + x * 4U;
+					uint8_t r = (x < 8 || y < 8 || x > w - 9 || y > h - 9) ? 0xffU : (uint8_t) (x & 0xffU);
+					uint8_t g = (uint8_t) (y & 0xffU);
+					uint8_t b = 0x40U;
+					/* B,G,R,A write works for common x8r8g8b8/a8r8g8b8 paths. */
+					p32[0] = b;
+					p32[1] = g;
+					p32[2] = r;
+					p32[3] = 0xffU;
+				}
 			}
 		}
 	}
 
-	__asm__ volatile("dsb sy");
-	__asm__ volatile("isb");
+	clean_dcache_range((uintptr_t) fb, frame_bytes * pages_to_paint);
 }
 
 void mk_payload_main(uint64_t fdt_ptr)
@@ -1027,8 +1204,17 @@ void mk_payload_main(uint64_t fdt_ptr)
 	const char *phx_partition;
 	const char *phx_partition_fallback;
 	const char *phx_magic;
+	const char *videolfb_lcmname;
+	const mk_stage0_panel_t *panel;
+	mk_stage0_display_ctx_t display_ctx;
+	mk_stage0_display_status_t display_status;
+	uint32_t fb_fallback_width;
+	uint32_t fb_fallback_height;
+	uint32_t fb_fallback_align;
 	uint64_t phx_ufs_offset;
 	uint64_t phx_emmc_offset;
+	uint64_t videolfb_islcmfound;
+	uint64_t videolfb_islcm_inited;
 
 	info.addr = 0;
 	info.size = 0;
@@ -1040,8 +1226,19 @@ void mk_payload_main(uint64_t fdt_ptr)
 	phx_partition = 0;
 	phx_partition_fallback = 0;
 	phx_magic = 0;
+	videolfb_lcmname = 0;
+	panel = 0;
+	display_ctx.runtime_lcm_name = 0;
+	display_ctx.videolfb_found = 0;
+	display_ctx.videolfb_inited = 0;
+	display_status = MK_STAGE0_DISPLAY_UNSUPPORTED;
+	fb_fallback_width = 0;
+	fb_fallback_height = 0;
+	fb_fallback_align = 32U;
 	phx_ufs_offset = 0;
 	phx_emmc_offset = 0;
+	videolfb_islcmfound = 0;
+	videolfb_islcm_inited = 0;
 
 	uart_puts_all("\r\n[mk] payload entry fdt=0x");
 	uart_puthex64_all(fdt_ptr);
@@ -1059,6 +1256,120 @@ void mk_payload_main(uint64_t fdt_ptr)
 	uart_puts_all(" fb_size=0x");
 	uart_puthex64_all(info.size);
 	uart_puts_all("\r\n");
+	if (info.addr == 0) {
+		parse_videolfb_from_chosen((const void *) (uintptr_t) fdt_ptr, &info);
+		if (info.addr != 0) {
+			uart_puts_all("[mk] fb fallback=atag,videolfb addr=0x");
+			uart_puthex64_all(info.addr);
+			uart_puts_all(" size=0x");
+			uart_puthex64_all(info.size);
+			uart_puts_all("\r\n");
+		}
+	}
+	videolfb_lcmname =
+		fdt_find_chosen_string((const void *) (uintptr_t) fdt_ptr,
+				      "atag,videolfb-lcmname");
+	(void) fdt_find_chosen_u64((const void *) (uintptr_t) fdt_ptr,
+				 "atag,videolfb-islcmfound", &videolfb_islcmfound);
+	(void) fdt_find_chosen_u64((const void *) (uintptr_t) fdt_ptr,
+				 "atag,videolfb-islcm_inited", &videolfb_islcm_inited);
+	uart_puts_all("[mk] videolfb lcm=");
+	uart_puts_all(videolfb_lcmname != 0 ? videolfb_lcmname : "(none)");
+	uart_puts_all(" found=");
+	uart_puthex64_all(videolfb_islcmfound);
+	uart_puts_all(" inited=");
+	uart_puthex64_all(videolfb_islcm_inited);
+	uart_puts_all("\r\n");
+	display_ctx.runtime_lcm_name = videolfb_lcmname;
+	display_ctx.videolfb_found = videolfb_islcmfound;
+	display_ctx.videolfb_inited = videolfb_islcm_inited;
+	if (MK_DEVICE_LCM_BOOT_NAME != 0) {
+		uart_puts_all("[mk] panel target=");
+		uart_puts_all(MK_DEVICE_LCM_BOOT_NAME);
+		uart_puts_all(" match=");
+		uart_puts_all((videolfb_lcmname != 0 && str_eq(videolfb_lcmname, MK_DEVICE_LCM_BOOT_NAME)) ? "yes" : "no");
+		uart_puts_all("\r\n");
+	}
+	panel = mk_stage0_panel_resolve(videolfb_lcmname, MK_DEVICE_LCM_BOOT_NAME);
+	if (panel != 0) {
+		fb_fallback_width = panel->fb_width;
+		fb_fallback_height = panel->fb_height;
+		fb_fallback_align = panel->fb_align;
+		if (panel->runtime_fb_addr != 0U) {
+			info.addr = panel->runtime_fb_addr;
+			info.size = panel->runtime_fb_size;
+			info.width = panel->fb_width;
+			info.height = panel->fb_height;
+			info.stride = panel->runtime_fb_stride;
+			info.format = 0;
+			uart_puts_all("[mk] fb override=device addr=0x");
+			uart_puthex64_all(info.addr);
+			uart_puts_all(" size=0x");
+			uart_puthex64_all(info.size);
+			uart_puts_all(" stride=0x");
+			uart_puthex64_all(info.stride);
+			uart_puts_all("\r\n");
+		}
+		uart_puts_all("[mk] panel profile=");
+		uart_puts_all(mk_stage0_panel_name(panel));
+		uart_puts_all(" fb=");
+		uart_puthex64_all(fb_fallback_width);
+		uart_puts_all("x");
+		uart_puthex64_all(fb_fallback_height);
+		uart_puts_all(" align=");
+		uart_puthex64_all(fb_fallback_align);
+		uart_puts_all(" lanes=");
+		uart_puthex64_all(panel->dsi_lanes);
+		uart_puts_all(" pkt=");
+		uart_puthex64_all(panel->dsi_packet_size);
+		uart_puts_all(" pll=");
+		uart_puthex64_all(panel->dsi_pll_clock_cmd);
+		uart_puts_all("/");
+		uart_puthex64_all(panel->dsi_pll_clock_vdo);
+		uart_puts_all(" mode=");
+		uart_puts_all(panel->dsi_mode == MK_STAGE0_DSI_MODE_CMD ? "cmd" : "sync-pulse-vdo");
+		uart_puts_all(" rst_ms=");
+		uart_puthex64_all(panel->reset_delay0_ms);
+		uart_puts_all("/");
+		uart_puthex64_all(panel->reset_delay1_ms);
+		uart_puts_all("/");
+		uart_puthex64_all(panel->reset_delay2_ms);
+		uart_puts_all("/");
+		uart_puthex64_all(panel->reset_delay3_ms);
+		uart_puts_all(" gpios=");
+		uart_puthex64_all(panel->reset_gpio);
+		uart_puts_all("/");
+		uart_puthex64_all(panel->bias_enp_gpio);
+		uart_puts_all("/");
+		uart_puthex64_all(panel->bias_enn_gpio);
+		uart_puts_all("\r\n");
+		display_status = mk_stage0_display_prepare(panel, &display_ctx);
+		uart_puts_all("[mk] display backend=");
+		uart_puts_all(mk_stage0_panel_backend_name(panel) != 0 ? mk_stage0_panel_backend_name(panel) : "(none)");
+		uart_puts_all(" status=");
+		uart_put_display_status(display_status);
+		uart_puts_all("\r\n");
+		if (display_status == MK_STAGE0_DISPLAY_BAD_STATE) {
+			uart_puts_all("[mk] display fail stage=");
+			uart_put_display_fail_stage(mk_stage0_display_last_fail_stage());
+			uart_puts_all(" idx=");
+			uart_puthex64_all(mk_stage0_display_last_fail_index());
+			uart_puts_all(" cmd=");
+			uart_puthex64_all(mk_stage0_display_last_fail_cmd());
+			uart_puts_all("\r\n");
+			if (mk_stage0_display_last_fail_stage() == MK_STAGE0_DISPLAY_FAIL_BIAS_I2C) {
+				uart_puts_all("[mk] bias-i2c err=");
+				uart_puthex64_all((uint64_t) (uint32_t) mk_stage0_mtk_i2c_last_error());
+				uart_puts_all(" status=");
+				uart_puthex64_all((uint64_t) mk_stage0_mtk_i2c_last_status());
+				uart_puts_all(" dbg0=");
+				uart_puthex64_all((uint64_t) mk_stage0_mtk_i2c_last_debug0());
+				uart_puts_all(" dbg1=");
+				uart_puthex64_all((uint64_t) mk_stage0_mtk_i2c_last_debug1());
+				uart_puts_all("\r\n");
+			}
+		}
+	}
 
 	phx_stage = fdt_find_chosen_string((const void *) (uintptr_t) fdt_ptr,
 					 "mk,phoenix-bootstage");
@@ -1106,7 +1417,7 @@ void mk_payload_main(uint64_t fdt_ptr)
 	uart_puts_all(" emmc_off=0x");
 	uart_puthex64_all(phx_emmc_offset);
 	uart_puts_all("\r\n");
-	draw_pattern(&info);
+	draw_pattern(&info, fb_fallback_width, fb_fallback_height, fb_fallback_align);
 
 	/* Keep the visual flare path short; recovery handoff should be immediate. */
 	for (delay = 0; delay < 2000000ULL; delay++) {

@@ -45,8 +45,12 @@ static const mk_stage0_panel_t g_panels[] = {
 		.bias_enn_gpio = 151U,
 		.vddio_gpio = MK_STAGE0_GPIO_NONE,
 		.runtime_fb_addr = 0x7b580000ULL,
-		/* 720x1600 x 4 bytes x 3 pages, from /proc/mtkfb on the live kernel. */
-		.runtime_fb_size = 0x00d7a000ULL,
+		/*
+		 * The reserved carveout is 3 pages, but the active mtkfb virtual
+		 * surface is 736x3200 -> 2 visible pages. Touching the third page
+		 * causes a second distorted redraw.
+		 */
+		.runtime_fb_size = 0x008fc800ULL,
 		.runtime_fb_stride = 2944U,
 		.lcd_bias_i2c_base = MK_STAGE0_I2C_NONE,
 		.lcd_bias_i2c_addr = 0U,

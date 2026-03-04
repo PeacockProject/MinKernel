@@ -2,6 +2,7 @@
 #include "mtk_panel.h"
 #include "mtk_display.h"
 #include "mtk_i2c.h"
+#include "peacock_logo_asset.h"
 
 #define FDT_MAGIC 0xd00dfeedU
 #define FDT_BEGIN_NODE 1U
@@ -445,6 +446,99 @@ static void clean_dcache_range(uintptr_t start, uint64_t len)
 	__asm__ volatile("isb");
 }
 
+static uint8_t glyph_row_for_char(char c, uint32_t row)
+{
+	static const uint8_t glyph_M[7] = {0x11U, 0x1bU, 0x15U, 0x15U, 0x11U, 0x11U, 0x11U};
+	static const uint8_t glyph_i[7] = {0x04U, 0x00U, 0x0cU, 0x04U, 0x04U, 0x04U, 0x0eU};
+	static const uint8_t glyph_n[7] = {0x00U, 0x00U, 0x1aU, 0x15U, 0x11U, 0x11U, 0x11U};
+	static const uint8_t glyph_K[7] = {0x11U, 0x12U, 0x14U, 0x18U, 0x14U, 0x12U, 0x11U};
+	static const uint8_t glyph_e[7] = {0x00U, 0x00U, 0x0eU, 0x11U, 0x1fU, 0x10U, 0x0fU};
+	static const uint8_t glyph_r[7] = {0x00U, 0x00U, 0x16U, 0x19U, 0x10U, 0x10U, 0x10U};
+	static const uint8_t glyph_l[7] = {0x0cU, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U, 0x0eU};
+	const uint8_t *glyph;
+
+	if (row >= 7U) {
+		return 0U;
+	}
+
+	switch (c) {
+	case 'M':
+		glyph = glyph_M;
+		break;
+	case 'i':
+		glyph = glyph_i;
+		break;
+	case 'n':
+		glyph = glyph_n;
+		break;
+	case 'K':
+		glyph = glyph_K;
+		break;
+	case 'e':
+		glyph = glyph_e;
+		break;
+	case 'r':
+		glyph = glyph_r;
+		break;
+	case 'l':
+		glyph = glyph_l;
+		break;
+	default:
+		return 0U;
+	}
+
+	return glyph[row];
+}
+
+static void draw_label_32(volatile uint8_t *fb, uint32_t stride, uint32_t w, uint32_t h)
+{
+	static const char text[] = "MinKernel";
+	const uint32_t glyph_w = 5U;
+	const uint32_t glyph_h = 7U;
+	const uint32_t scale = 4U;
+	const uint32_t spacing = 4U;
+	const uint32_t text_w =
+		((sizeof(text) - 1U) * glyph_w * scale) +
+		((sizeof(text) - 2U) * spacing);
+	uint32_t base_x = 0U;
+	uint32_t base_y = 32U;
+	uint32_t i;
+	uint32_t row;
+	uint32_t col;
+	uint32_t sy;
+	uint32_t sx;
+
+	if (fb == 0 || stride == 0U || w == 0U || h == 0U) {
+		return;
+	}
+
+	if (w > text_w) {
+		base_x = (w - text_w) / 2U;
+	}
+	if (base_y + (glyph_h * scale) >= h) {
+		return;
+	}
+
+	for (i = 0; i < (sizeof(text) - 1U); i++) {
+		uint32_t char_x = base_x + (i * ((glyph_w * scale) + spacing));
+		for (row = 0; row < glyph_h; row++) {
+			uint8_t bits = glyph_row_for_char(text[i], row);
+			for (col = 0; col < glyph_w; col++) {
+				if ((bits & (1U << (glyph_w - 1U - col))) == 0U) {
+					continue;
+				}
+				for (sy = 0; sy < scale; sy++) {
+					volatile uint32_t *line32 =
+						(volatile uint32_t *) (fb + ((uint64_t) (base_y + (row * scale) + sy) * stride));
+					for (sx = 0; sx < scale; sx++) {
+						line32[char_x + (col * scale) + sx] = 0xffffffffU;
+					}
+				}
+			}
+		}
+	}
+}
+
 static void parse_reg(const uint8_t *buf, uint32_t len, simplefb_info_t *info)
 {
 	if (len >= 16) {
@@ -865,7 +959,23 @@ static int write_para_bcb_recovery(void)
 	return 1;
 }
 
-static void reboot_recovery_wdt(void)
+static void trigger_recovery_wdt_reset(void)
+{
+	if (g_wdt_base == 0) {
+		for (;;) {
+			__asm__ volatile("wfe");
+		}
+	}
+
+	mmio_write32(g_wdt_base + MTK_WDT_RST, MTK_WDT_RST_RELOAD);
+	mmio_write32(g_wdt_base + MTK_WDT_SWRST, MTK_WDT_SWRST_KEY);
+
+	for (;;) {
+		__asm__ volatile("");
+	}
+}
+
+static void arm_recovery_wdt(void)
 {
 	uint32_t reg_mode;
 	uint32_t reg_interval;
@@ -943,13 +1053,6 @@ static void reboot_recovery_wdt(void)
 	uart_puts_all(" req_irq=0x");
 	uart_puthex64_all(mmio_read32(g_wdt_base + MTK_WDT_REQ_IRQ_EN));
 	uart_puts_all("\r\n");
-
-	mmio_write32(g_wdt_base + MTK_WDT_RST, MTK_WDT_RST_RELOAD);
-	mmio_write32(g_wdt_base + MTK_WDT_SWRST, MTK_WDT_SWRST_KEY);
-
-	for (;;) {
-		__asm__ volatile("");
-	}
 }
 
 static void parse_simplefb_from_fdt(const void *fdt, simplefb_info_t *info)
@@ -1154,18 +1257,41 @@ static void draw_pattern(const simplefb_info_t *info,
 	}
 	if (bpp == 4U && fallback_width != 0U && fallback_height != 0U &&
 	    w == fallback_width && h == fallback_height) {
-		uint32_t color = 0xff00ffffU; /* bright cyan, same on every page */
-		for (page = 0; page < pages_to_paint; page++) {
-			volatile uint8_t *page_fb = fb + (page * frame_bytes);
-			for (y = 0; y < h; y++) {
-				volatile uint32_t *line32 =
-					(volatile uint32_t *) (page_fb + ((uint64_t) y * stride));
-				for (x = 0; x < w; x++) {
-					line32[x] = color;
-				}
+		uint32_t logo_w = MK_STAGE0_PEACOCK_LOGO_WIDTH;
+		uint32_t logo_h = MK_STAGE0_PEACOCK_LOGO_HEIGHT;
+		uint32_t logo_x = 0U;
+		uint32_t logo_y = 0U;
+		uint32_t stride_px = stride / 4U;
+		if (logo_w > w) {
+			logo_w = w;
+		}
+		if (logo_h > h) {
+			logo_h = h;
+		}
+		if (w > logo_w) {
+			logo_x = (w - logo_w) / 2U;
+		}
+		if (h > logo_h) {
+			logo_y = (h - logo_h) / 2U;
+		}
+		for (y = 0; y < h; y++) {
+			volatile uint32_t *line32 =
+				(volatile uint32_t *) (fb + ((uint64_t) y * stride));
+			for (x = 0; x < stride_px; x++) {
+				line32[x] = 0xff000000U;
 			}
 		}
-		clean_dcache_range((uintptr_t) fb, frame_bytes * pages_to_paint);
+		draw_label_32(fb, stride, w, h);
+		for (y = 0; y < logo_h; y++) {
+			volatile uint32_t *line32 =
+				(volatile uint32_t *) (fb + ((uint64_t) (logo_y + y) * stride));
+			const uint8_t *src =
+				&g_peacock_logo_index[(uint64_t) y * (uint64_t) MK_STAGE0_PEACOCK_LOGO_WIDTH];
+			for (x = 0; x < logo_w; x++) {
+				line32[logo_x + x] = g_peacock_logo_palette[src[x]];
+			}
+		}
+		clean_dcache_range((uintptr_t) fb, frame_bytes);
 		return;
 	}
 
@@ -1417,9 +1543,7 @@ void mk_payload_main(uint64_t fdt_ptr)
 	uart_puts_all(" emmc_off=0x");
 	uart_puthex64_all(phx_emmc_offset);
 	uart_puts_all("\r\n");
-	draw_pattern(&info, fb_fallback_width, fb_fallback_height, fb_fallback_align);
-
-	/* Keep the visual flare path short; recovery handoff should be immediate. */
+	/* Keep the pre-draw path short, but do not leave visible work after draw. */
 	for (delay = 0; delay < 2000000ULL; delay++) {
 		if ((delay & 0x3fffULL) == 0) {
 			pet_wdt();
@@ -1428,5 +1552,13 @@ void mk_payload_main(uint64_t fdt_ptr)
 	}
 
 	uart_puts_all("[mk] payload loop end\r\n");
-	reboot_recovery_wdt();
+	arm_recovery_wdt();
+	draw_pattern(&info, fb_fallback_width, fb_fallback_height, fb_fallback_align);
+	for (delay = 0; delay < 200000ULL; delay++) {
+		if ((delay & 0x3fffULL) == 0) {
+			pet_wdt();
+		}
+		__asm__ volatile("");
+	}
+	trigger_recovery_wdt_reset();
 }

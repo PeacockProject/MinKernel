@@ -67,7 +67,8 @@ _start:
 	/* Restore FDT pointer into x0 before entering C. */
 	mov x0, x19
 
-	adr x9, __mk_stack_top
+	adrp x9, __mk_stack_top
+	add x9, x9, :lo12:__mk_stack_top
 	mov sp, x9
 	bl mk_payload_main
 1:
@@ -85,7 +86,8 @@ _start_alias:
 	adr x0, .Lel2_vectors
 	msr vbar_el2, x0
 	isb
-	adr x9, __mk_stack_top
+	adrp x9, __mk_stack_top
+	add x9, x9, :lo12:__mk_stack_top
 	mov sp, x9
 	bl mk_payload_main
 2:

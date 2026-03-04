@@ -78,6 +78,25 @@ typedef struct {
 #define SDC_CFG_BUSWIDTH_8BIT (0x2U << 16)
 
 #define MMC_CMD24_WRITE_BLOCK 24U
+
+/* MediaTek OVL0 overlay plane carrying inherited warning text. */
+#define MTK_DISP_OVL0_BASE 0x1400b000ULL
+#define MTK_DISP_OVL_TRIG 0x010U
+#define MTK_DISP_OVL_SRC_CON 0x02cU
+#define MTK_DISP_OVL_L3_CON 0x090U
+#define MTK_DISP_OVL_L3_SRC_SIZE 0x098U
+#define MTK_DISP_OVL_L3_OFFSET 0x09cU
+#define MTK_DISP_OVL_L3_ADDR 0x0fa0U
+#define MTK_DISP_OVL_L3_PITCH 0x0a4U
+#define MTK_DISP_OVL_RDMA3_CTRL 0x120U
+#define MTK_DISP_OVL_L3_CLEAR 0x268U
+#define MTK_DISP_OVL_DATAPATH_EXT_CON 0x324U
+#define MTK_DISP_OVL_EL2_CON 0x370U
+#define MTK_DISP_OVL_EL2_SRC_SIZE 0x378U
+#define MTK_DISP_OVL_EL2_OFFSET 0x37cU
+#define MTK_DISP_OVL_EL2_ADDR 0x0fb8U
+#define MTK_DISP_OVL_EL2_PITCH 0x384U
+#define MTK_DISP_OVL_EL2_CLEAR 0x398U
 #define MMC_RSP_R1 1U
 #define MMC_RAWCMD(opcode, resp, blklen) \
 	(((opcode) & 0x3fU) | (((resp) & 0x7U) << 7) | (((blklen) & 0xfffU) << 16) | (1U << 13) | (1U << 11))
@@ -446,6 +465,79 @@ static void clean_dcache_range(uintptr_t start, uint64_t len)
 	__asm__ volatile("isb");
 }
 
+static uint32_t mmio_read32(uint64_t addr);
+static void mmio_write32(uint64_t addr, uint32_t value);
+static void pet_wdt(void);
+
+static void disable_inherited_ovl0_overlay(void)
+{
+	uint32_t src_con;
+
+	/*
+	 * TWRP leaves an inherited warning strip on OVL0 layer3 plus an ext
+	 * attachment. It is separate from the main RGBA framebuffer, so clear
+	 * that overlay plane at the source.
+	 */
+	src_con = mmio_read32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_SRC_CON);
+	src_con &= ~(1U << 3);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_SRC_CON, src_con);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_CON, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_SRC_SIZE, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_OFFSET, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_ADDR, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_PITCH, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_RDMA3_CTRL, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_CLEAR, 0xffffffffU);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_DATAPATH_EXT_CON, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_CON, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_SRC_SIZE, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_OFFSET, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_ADDR, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_PITCH, 0U);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_CLEAR, 0xffffffffU);
+	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_TRIG, 1U);
+}
+
+static uint64_t read_cntfrq_el0(void)
+{
+	uint64_t v;
+
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+	return v;
+}
+
+static uint64_t read_cntpct_el0(void)
+{
+	uint64_t v;
+
+	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
+	return v;
+}
+
+static void delay_ms_calibrated(uint32_t ms)
+{
+	uint64_t freq;
+	uint64_t start;
+	uint64_t target_ticks;
+
+	if (ms == 0U) {
+		return;
+	}
+
+	freq = read_cntfrq_el0();
+	if (freq == 0U) {
+		return;
+	}
+
+	start = read_cntpct_el0();
+	target_ticks = (freq * (uint64_t) ms) / 1000ULL;
+
+	while ((read_cntpct_el0() - start) < target_ticks) {
+		pet_wdt();
+		__asm__ volatile("");
+	}
+}
+
 static uint8_t glyph_row_for_char(char c, uint32_t row)
 {
 	static const uint8_t glyph_M[7] = {0x11U, 0x1bU, 0x15U, 0x15U, 0x11U, 0x11U, 0x11U};
@@ -501,7 +593,7 @@ static void draw_label_32(volatile uint8_t *fb, uint32_t stride, uint32_t w, uin
 		((sizeof(text) - 1U) * glyph_w * scale) +
 		((sizeof(text) - 2U) * spacing);
 	uint32_t base_x = 0U;
-	uint32_t base_y = 32U;
+	uint32_t base_y = 56U;
 	uint32_t i;
 	uint32_t row;
 	uint32_t col;
@@ -1553,12 +1645,8 @@ void mk_payload_main(uint64_t fdt_ptr)
 
 	uart_puts_all("[mk] payload loop end\r\n");
 	arm_recovery_wdt();
+	disable_inherited_ovl0_overlay();
 	draw_pattern(&info, fb_fallback_width, fb_fallback_height, fb_fallback_align);
-	for (delay = 0; delay < 200000ULL; delay++) {
-		if ((delay & 0x3fffULL) == 0) {
-			pet_wdt();
-		}
-		__asm__ volatile("");
-	}
+	delay_ms_calibrated(1500U);
 	trigger_recovery_wdt_reset();
 }

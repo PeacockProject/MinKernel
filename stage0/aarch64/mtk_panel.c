@@ -52,10 +52,10 @@ static const mk_stage0_panel_t g_panels[] = {
 		 */
 		.runtime_fb_size = 0x008fc800ULL,
 		.runtime_fb_stride = 2944U,
-		.lcd_bias_i2c_base = MK_STAGE0_I2C_NONE,
-		.lcd_bias_i2c_addr = 0U,
-		.lcd_bias_voltage_reg = 0U,
-		.lcd_bias_ctrl3_reg = MK_STAGE0_LCD_BIAS_SKIP_REG,
+		.lcd_bias_i2c_base = 0x1100f000ULL,
+		.lcd_bias_i2c_addr = 0x3eU,
+		.lcd_bias_voltage_reg = 0x0fU,
+		.lcd_bias_ctrl3_reg = 0x43U,
 		.dsi_mode = MK_STAGE0_DSI_MODE_SYNC_PULSE_VDO,
 	},
 	{

@@ -1,4 +1,5 @@
 #include "mtk_display.h"
+
 static mk_stage0_display_fail_stage_t g_last_fail_stage = MK_STAGE0_DISPLAY_FAIL_NONE;
 static uint32_t g_last_fail_index;
 static uint32_t g_last_fail_cmd;
@@ -10,7 +11,7 @@ static void clear_fail_state(void)
 	g_last_fail_cmd = 0U;
 }
 
-static mk_stage0_display_status_t prepare_nt35695b_fhd_cmd_auo_rt5081(const mk_stage0_panel_t *panel,
+static mk_stage0_display_status_t prepare_ilt7807s_hlt_jelly_hdp_vdo(const mk_stage0_panel_t *panel,
 						      const mk_stage0_display_ctx_t *ctx)
 {
 	clear_fail_state();
@@ -18,19 +19,16 @@ static mk_stage0_display_status_t prepare_nt35695b_fhd_cmd_auo_rt5081(const mk_s
 	if (panel == 0 || ctx == 0) {
 		return MK_STAGE0_DISPLAY_BAD_STATE;
 	}
-
-	if (ctx->videolfb_found == 0) {
-		return MK_STAGE0_DISPLAY_BAD_STATE;
-	}
-
-	/*
-	 * For this device, the boot ROM / preloader leaves a visible panel state
-	 * behind, but our hard reset path tears it down and we do not yet have a
-	 * proven bias bring-up sequence to restore it. Preserve the inherited
-	 * panel state for now and do not touch the panel command path here.
-	 * Framebuffer writes are tested separately from kernel_payload_main().
-	 */
 	return MK_STAGE0_DISPLAY_READY;
+}
+
+static mk_stage0_display_status_t prepare_nt35695b_fhd_cmd_auo_rt5081(const mk_stage0_panel_t *panel,
+						      const mk_stage0_display_ctx_t *ctx)
+{
+	clear_fail_state();
+	(void)panel;
+	(void)ctx;
+	return MK_STAGE0_DISPLAY_UNSUPPORTED;
 }
 
 mk_stage0_display_status_t mk_stage0_display_prepare(const mk_stage0_panel_t *panel,
@@ -50,6 +48,7 @@ mk_stage0_display_status_t mk_stage0_display_prepare(const mk_stage0_panel_t *pa
 
 	switch (panel->backend) {
 	case MK_STAGE0_PANEL_BACKEND_ILT7807S_HLT_JELLY_HDP_VDO:
+		return prepare_ilt7807s_hlt_jelly_hdp_vdo(panel, ctx);
 	case MK_STAGE0_PANEL_BACKEND_NT35695B_FHD_CMD_AUO_RT5081:
 		return prepare_nt35695b_fhd_cmd_auo_rt5081(panel, ctx);
 	case MK_STAGE0_PANEL_BACKEND_NONE:

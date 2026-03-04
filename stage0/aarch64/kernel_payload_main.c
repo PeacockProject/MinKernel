@@ -81,8 +81,15 @@ typedef struct {
 
 /* MediaTek OVL0 overlay plane carrying inherited warning text. */
 #define MTK_DISP_OVL0_BASE 0x1400b000ULL
+#define MTK_DISP_OVL0_2L_BASE 0x1400c000ULL
 #define MTK_DISP_OVL_TRIG 0x010U
 #define MTK_DISP_OVL_SRC_CON 0x02cU
+#define MTK_DISP_OVL_L0_CON 0x030U
+#define MTK_DISP_OVL_L0_SRC_SIZE 0x038U
+#define MTK_DISP_OVL_L0_OFFSET 0x03cU
+#define MTK_DISP_OVL_L0_PITCH 0x044U
+#define MTK_DISP_OVL_L0_ADDR 0x0f40U
+#define MTK_DISP_OVL_L0_CLEAR 0x25cU
 #define MTK_DISP_OVL_L3_CON 0x090U
 #define MTK_DISP_OVL_L3_SRC_SIZE 0x098U
 #define MTK_DISP_OVL_L3_OFFSET 0x09cU
@@ -97,6 +104,11 @@ typedef struct {
 #define MTK_DISP_OVL_EL2_ADDR 0x0fb8U
 #define MTK_DISP_OVL_EL2_PITCH 0x384U
 #define MTK_DISP_OVL_EL2_CLEAR 0x398U
+
+#define MTK_OPPO_A16_WARNBUF_ADDR 0x41438fc0ULL
+#define MTK_OPPO_A16_WARNBUF_WIDTH 720U
+#define MTK_OPPO_A16_WARNBUF_HEIGHT 101U
+#define MTK_OPPO_A16_WARNBUF_PITCH 1440U
 #define MMC_RSP_R1 1U
 #define MMC_RAWCMD(opcode, resp, blklen) \
 	(((opcode) & 0x3fU) | (((resp) & 0x7U) << 7) | (((blklen) & 0xfffU) << 16) | (1U << 13) | (1U << 11))
@@ -264,6 +276,16 @@ static void uart_put_display_fail_stage(mk_stage0_display_fail_stage_t stage)
 		uart_puts_all("unknown");
 		return;
 	}
+}
+
+static uint32_t reg_read32_local(uint64_t addr)
+{
+	return *(volatile uint32_t *)(uintptr_t) addr;
+}
+
+static void reg_write32_local(uint64_t addr, uint32_t value)
+{
+	*(volatile uint32_t *)(uintptr_t) addr = value;
 }
 
 static int fdt_find_chosen_prop(const void *fdt, const char *prop_name,
@@ -468,35 +490,8 @@ static void clean_dcache_range(uintptr_t start, uint64_t len)
 static uint32_t mmio_read32(uint64_t addr);
 static void mmio_write32(uint64_t addr, uint32_t value);
 static void pet_wdt(void);
-
-static void disable_inherited_ovl0_overlay(void)
-{
-	uint32_t src_con;
-
-	/*
-	 * TWRP leaves an inherited warning strip on OVL0 layer3 plus an ext
-	 * attachment. It is separate from the main RGBA framebuffer, so clear
-	 * that overlay plane at the source.
-	 */
-	src_con = mmio_read32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_SRC_CON);
-	src_con &= ~(1U << 3);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_SRC_CON, src_con);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_CON, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_SRC_SIZE, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_OFFSET, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_ADDR, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_PITCH, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_RDMA3_CTRL, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_CLEAR, 0xffffffffU);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_DATAPATH_EXT_CON, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_CON, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_SRC_SIZE, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_OFFSET, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_ADDR, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_PITCH, 0U);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_CLEAR, 0xffffffffU);
-	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_TRIG, 1U);
-}
+static void uart_puts_all(const char *s);
+static void uart_puthex64_all(uint64_t v);
 
 static uint64_t read_cntfrq_el0(void)
 {
@@ -629,6 +624,118 @@ static void draw_label_32(volatile uint8_t *fb, uint32_t stride, uint32_t w, uin
 			}
 		}
 	}
+}
+
+static void render_logo_page_rgba(volatile uint8_t *fb, uint32_t stride, uint32_t w, uint32_t h)
+{
+	uint32_t logo_w = MK_STAGE0_PEACOCK_LOGO_WIDTH;
+	uint32_t logo_h = MK_STAGE0_PEACOCK_LOGO_HEIGHT;
+	uint32_t logo_x = 0U;
+	uint32_t logo_y = 0U;
+	uint32_t stride_px = stride / 4U;
+	uint32_t x;
+	uint32_t y;
+
+	if (fb == 0 || stride == 0U || w == 0U || h == 0U) {
+		return;
+	}
+
+	if (logo_w > w) {
+		logo_w = w;
+	}
+	if (logo_h > h) {
+		logo_h = h;
+	}
+	if (w > logo_w) {
+		logo_x = (w - logo_w) / 2U;
+	}
+	if (h > logo_h) {
+		logo_y = (h - logo_h) / 2U;
+	}
+
+	for (y = 0; y < h; y++) {
+		volatile uint32_t *line32 =
+			(volatile uint32_t *) (fb + ((uint64_t) y * stride));
+		for (x = 0; x < stride_px; x++) {
+			line32[x] = 0xff000000U;
+		}
+	}
+
+	draw_label_32(fb, stride, w, h);
+
+	for (y = 0; y < logo_h; y++) {
+		volatile uint32_t *line32 =
+			(volatile uint32_t *) (fb + ((uint64_t) (logo_y + y) * stride));
+		const uint8_t *src =
+			&g_peacock_logo_index[(uint64_t) y * (uint64_t) MK_STAGE0_PEACOCK_LOGO_WIDTH];
+		for (x = 0; x < logo_w; x++) {
+			line32[logo_x + x] = g_peacock_logo_palette[src[x]];
+		}
+	}
+}
+
+static __attribute__((unused)) void try_direct_link_flip_and_disable_strip(const simplefb_info_t *info,
+									   uint32_t fallback_width,
+									   uint32_t fallback_height,
+									   uint32_t fallback_align)
+{
+	uint32_t bpp;
+	uint32_t w;
+	uint32_t h;
+	uint32_t stride;
+	uint64_t page0_addr;
+	uint32_t src_con;
+	uint32_t src_con_2l;
+
+	if (info == 0 || info->addr == 0U) {
+		return;
+	}
+
+	bpp = bpp_from_format(info->format);
+	w = info->width;
+	h = info->height;
+	stride = info->stride;
+	if ((w == 0U || h == 0U) && fallback_width != 0U && fallback_height != 0U) {
+		w = fallback_width;
+		h = fallback_height;
+		if (stride == 0U) {
+			stride = align_up_u32(w, fallback_align) * 4U;
+		}
+	}
+	if (bpp != 4U || w == 0U || h == 0U || stride == 0U) {
+		return;
+	}
+
+	page0_addr = info->addr;
+
+	src_con = reg_read32_local(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_SRC_CON);
+	src_con &= ~0x8U;
+	reg_write32_local(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_SRC_CON, src_con);
+	reg_write32_local(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_CON, 0U);
+	reg_write32_local(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_SRC_SIZE, 0U);
+	reg_write32_local(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_OFFSET, 0U);
+	reg_write32_local(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_ADDR, 0U);
+	reg_write32_local(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_PITCH, 0U);
+	reg_write32_local(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_CLEAR, 1U);
+
+	src_con_2l = reg_read32_local(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_SRC_CON);
+	src_con_2l |= 0x1U;
+	reg_write32_local(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_SRC_CON, src_con_2l);
+	reg_write32_local(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_L0_ADDR, (uint32_t) page0_addr);
+	reg_write32_local(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_L0_OFFSET, 0U);
+	reg_write32_local(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_L0_SRC_SIZE,
+			 (h << 16) | (w & 0xfffU));
+	reg_write32_local(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_L0_CLEAR, 1U);
+	reg_write32_local(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_TRIG, 1U);
+	reg_write32_local(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_TRIG, 1U);
+
+	uart_puts_all("[mk] relatch page0=0x");
+	uart_puthex64_all(page0_addr);
+	uart_puts_all(" ovl0.src=0x");
+	uart_puthex64_all(reg_read32_local(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_SRC_CON));
+	uart_puts_all(" ovl0_2l.src=0x");
+	uart_puthex64_all(reg_read32_local(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_SRC_CON));
+	uart_puts_all("\r\n");
 }
 
 static void parse_reg(const uint8_t *buf, uint32_t len, simplefb_info_t *info)
@@ -1349,40 +1456,7 @@ static void draw_pattern(const simplefb_info_t *info,
 	}
 	if (bpp == 4U && fallback_width != 0U && fallback_height != 0U &&
 	    w == fallback_width && h == fallback_height) {
-		uint32_t logo_w = MK_STAGE0_PEACOCK_LOGO_WIDTH;
-		uint32_t logo_h = MK_STAGE0_PEACOCK_LOGO_HEIGHT;
-		uint32_t logo_x = 0U;
-		uint32_t logo_y = 0U;
-		uint32_t stride_px = stride / 4U;
-		if (logo_w > w) {
-			logo_w = w;
-		}
-		if (logo_h > h) {
-			logo_h = h;
-		}
-		if (w > logo_w) {
-			logo_x = (w - logo_w) / 2U;
-		}
-		if (h > logo_h) {
-			logo_y = (h - logo_h) / 2U;
-		}
-		for (y = 0; y < h; y++) {
-			volatile uint32_t *line32 =
-				(volatile uint32_t *) (fb + ((uint64_t) y * stride));
-			for (x = 0; x < stride_px; x++) {
-				line32[x] = 0xff000000U;
-			}
-		}
-		draw_label_32(fb, stride, w, h);
-		for (y = 0; y < logo_h; y++) {
-			volatile uint32_t *line32 =
-				(volatile uint32_t *) (fb + ((uint64_t) (logo_y + y) * stride));
-			const uint8_t *src =
-				&g_peacock_logo_index[(uint64_t) y * (uint64_t) MK_STAGE0_PEACOCK_LOGO_WIDTH];
-			for (x = 0; x < logo_w; x++) {
-				line32[logo_x + x] = g_peacock_logo_palette[src[x]];
-			}
-		}
+		render_logo_page_rgba(fb, stride, w, h);
 		clean_dcache_range((uintptr_t) fb, frame_bytes);
 		return;
 	}
@@ -1645,7 +1719,6 @@ void mk_payload_main(uint64_t fdt_ptr)
 
 	uart_puts_all("[mk] payload loop end\r\n");
 	arm_recovery_wdt();
-	disable_inherited_ovl0_overlay();
 	draw_pattern(&info, fb_fallback_width, fb_fallback_height, fb_fallback_align);
 	delay_ms_calibrated(1500U);
 	trigger_recovery_wdt_reset();

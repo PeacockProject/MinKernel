@@ -461,7 +461,7 @@ int mk_stage0_mtk_dsi_host_init(const mk_stage0_panel_t *panel)
 		    MTK_DSI_COM_CTRL_DSI_RESET | MTK_DSI_COM_CTRL_DPHY_RESET);
 	reg_write32(MTK_DSI0_BASE + MTK_DSI_COM_CTRL, 0U);
 
-	reg_write32(MTK_DSI0_BASE + MTK_DSI_MODE_CTRL, (uint32_t) panel->dsi_mode);
+	reg_write32(MTK_DSI0_BASE + MTK_DSI_MODE_CTRL, (uint32_t) MK_STAGE0_DSI_MODE_CMD);
 	reg_write32(MTK_DSI0_BASE + MTK_DSI_TXRX_CTRL, pack_txrx_ctrl(panel));
 	reg_write32(MTK_DSI0_BASE + MTK_DSI_PSCTRL, pack_psctrl(panel));
 	reg_write32(MTK_DSI0_BASE + MTK_DSI_VSA_NL, panel->dsi_vsync_active);
@@ -482,6 +482,11 @@ int mk_stage0_mtk_dsi_host_init(const mk_stage0_panel_t *panel)
 	reg_write32(MTK_DSI0_BASE + MTK_DSI_START, 0U);
 
 	return dsi_wait_not_busy();
+}
+
+void mk_stage0_mtk_dsi_set_mode(mk_stage0_dsi_mode_t mode)
+{
+	reg_write32(MTK_DSI0_BASE + MTK_DSI_MODE_CTRL, (uint32_t) mode);
 }
 
 static int dsi_write_t0(uint8_t data_id, uint8_t data0, uint8_t data1)
@@ -520,22 +525,12 @@ int mk_stage0_mtk_dsi_write(uint8_t cmd, uint8_t count, const uint8_t *data)
 		return -1;
 	}
 
-	if (cmd < 0xb0U) {
-		if (count > 1U) {
-			data_id = MTK_DSI_DCS_LONG_PACKET_ID;
-		} else if (count == 1U) {
-			return dsi_write_t0(MTK_DSI_DCS_SHORT_PACKET_ID_1, cmd, data[0]);
-		} else {
-			return dsi_write_t0(MTK_DSI_DCS_SHORT_PACKET_ID_0, cmd, 0U);
-		}
+	if (count > 1U) {
+		data_id = MTK_DSI_DCS_LONG_PACKET_ID;
+	} else if (count == 1U) {
+		return dsi_write_t0(MTK_DSI_DCS_SHORT_PACKET_ID_1, cmd, data[0]);
 	} else {
-		if (count > 1U) {
-			data_id = MTK_DSI_GENERIC_LONG_PACKET_ID;
-		} else if (count == 1U) {
-			return dsi_write_t0(MTK_DSI_GENERIC_SHORT_PACKET_ID_2, cmd, data[0]);
-		} else {
-			return dsi_write_t0(MTK_DSI_GENERIC_SHORT_PACKET_ID_1, cmd, 0U);
-		}
+		return dsi_write_t0(MTK_DSI_DCS_SHORT_PACKET_ID_0, cmd, 0U);
 	}
 
 	if (dsi_wait_not_busy() != 0) {

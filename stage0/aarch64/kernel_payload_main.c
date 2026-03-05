@@ -2,6 +2,7 @@
 #include "mtk_panel.h"
 #include "mtk_display.h"
 #include "mtk_i2c.h"
+#include "mtk_usb.h"
 #include "peacock_logo_asset.h"
 
 #define FDT_MAGIC 0xd00dfeedU
@@ -55,13 +56,16 @@ typedef struct {
 #define MSDC_INT 0x0cU
 #define MSDC_FIFOCS 0x14U
 #define MSDC_TXDATA 0x18U
+#define MSDC_RXDATA 0x1cU
 #define SDC_CFG 0x30U
 #define SDC_CMD 0x34U
 #define SDC_ARG 0x38U
 #define SDC_STS 0x3cU
 #define SDC_BLK_NUM 0x50U
 
+#define MSDC_CFG_RST (1U << 2)
 #define MSDC_CFG_PIO (1U << 3)
+#define MSDC_FIFOCS_RXCNT_MASK 0xffU
 #define MSDC_FIFOCS_TXCNT_MASK (0xffU << 16)
 #define MSDC_FIFOCS_CLR (1U << 31)
 #define MSDC_INT_CMDRDY (1U << 8)
@@ -77,7 +81,10 @@ typedef struct {
 #define SDC_CFG_BUSWIDTH_MASK (0x3U << 16)
 #define SDC_CFG_BUSWIDTH_8BIT (0x2U << 16)
 
+#define MMC_CMD17_READ_SINGLE_BLOCK 17U
 #define MMC_CMD24_WRITE_BLOCK 24U
+#define MMC_CMD6_SWITCH 6U
+#define MMC_CMD8_SEND_EXT_CSD 8U
 
 /* MediaTek OVL0 overlay plane carrying inherited warning text. */
 #define MTK_DISP_OVL0_BASE 0x1400b000ULL
@@ -110,8 +117,11 @@ typedef struct {
 #define MTK_OPPO_A16_WARNBUF_HEIGHT 101U
 #define MTK_OPPO_A16_WARNBUF_PITCH 1440U
 #define MMC_RSP_R1 1U
-#define MMC_RAWCMD(opcode, resp, blklen) \
-	(((opcode) & 0x3fU) | (((resp) & 0x7U) << 7) | (((blklen) & 0xfffU) << 16) | (1U << 13) | (1U << 11))
+#define MMC_RAWCMD_NODATA(opcode, resp) (((opcode) & 0x3fU) | (((resp) & 0x7U) << 7))
+#define MMC_RAWCMD_READ(opcode, resp, blklen) \
+	(((opcode) & 0x3fU) | (((resp) & 0x7U) << 7) | (((blklen) & 0xfffU) << 16) | (1U << 11))
+#define MMC_RAWCMD_WRITE(opcode, resp, blklen) \
+	(MMC_RAWCMD_READ((opcode), (resp), (blklen)) | (1U << 13))
 
 #ifndef MK_DEVICE_PHOENIX_BOOTSTAGE
 #define MK_DEVICE_PHOENIX_BOOTSTAGE ((const char *) 0)
@@ -141,14 +151,34 @@ typedef struct {
 #define MK_DEVICE_BCB_PARA_LBA 0ULL
 #endif
 
+#ifndef MK_DEVICE_BOOT_LABEL
+#define MK_DEVICE_BOOT_LABEL ((const char *) 0)
+#endif
+
+#ifndef MK_DEVICE_ROOT_LABEL
+#define MK_DEVICE_ROOT_LABEL ((const char *) 0)
+#endif
+
 #ifndef MK_DEVICE_LCM_BOOT_NAME
 #define MK_DEVICE_LCM_BOOT_NAME ((const char *) 0)
 #endif
 
+#ifndef MK_DEVICE_HAS_FASTBOOT_USB
+#define MK_DEVICE_HAS_FASTBOOT_USB 0
+#endif
+
 static uint64_t g_wdt_base;
 static int g_wdt_active;
+static uint64_t g_peacock_boot_lba;
+static uint64_t g_peacock_boot_count;
+static uint64_t g_peacock_root_lba;
+static uint64_t g_peacock_root_count;
+static int g_peacock_boot_found;
+static int g_peacock_root_found;
 
-static void uart_puts_all(const char *s);
+void uart_puts_all(const char *s);
+static void arm_recovery_wdt(void);
+static void trigger_recovery_wdt_reset(void);
 
 static uint32_t be32_read(const uint8_t *p)
 {
@@ -490,8 +520,8 @@ static void clean_dcache_range(uintptr_t start, uint64_t len)
 static uint32_t mmio_read32(uint64_t addr);
 static void mmio_write32(uint64_t addr, uint32_t value);
 static void pet_wdt(void);
-static void uart_puts_all(const char *s);
-static void uart_puthex64_all(uint64_t v);
+void uart_puts_all(const char *s);
+void uart_puthex64_all(uint64_t v);
 
 static uint64_t read_cntfrq_el0(void)
 {
@@ -1004,7 +1034,7 @@ static void uart_putc_all(char c)
 	uart_putc_one(MK_UART0_BASE, c);
 }
 
-static void uart_puts_all(const char *s)
+void uart_puts_all(const char *s)
 {
 	uint32_t i = 0;
 
@@ -1017,7 +1047,7 @@ static void uart_puts_all(const char *s)
 	}
 }
 
-static void uart_puthex64_all(uint64_t v)
+void uart_puthex64_all(uint64_t v)
 {
 	static const char hex[] = "0123456789abcdef";
 	int i;
@@ -1084,6 +1114,650 @@ static int wait_for_mask_set(uint64_t addr, uint32_t mask, uint32_t max_iters)
 	return 0;
 }
 
+static void msdc0_reset_host(void)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+
+	mmio_write32(base + MSDC_CFG, mmio_read32(base + MSDC_CFG) | MSDC_CFG_RST);
+	(void) wait_for_mask_clear(base + MSDC_CFG, MSDC_CFG_RST, 200000U);
+	mmio_write32(base + MSDC_INT, 0xffffffffU);
+	mmio_write32(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR);
+	(void) wait_for_mask_clear(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR, 200000U);
+}
+
+static int msdc0_send_cmd_only(uint32_t opcode, uint32_t arg)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+	uint32_t rawcmd;
+
+	if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+		msdc0_reset_host();
+		if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+			return 0;
+		}
+	}
+
+	mmio_write32(base + MSDC_INT, 0xffffffffU);
+	mmio_write32(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR);
+	if (!wait_for_mask_clear(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR, 200000U)) {
+		msdc0_reset_host();
+		return 0;
+	}
+
+	mmio_write32(base + MSDC_CFG, mmio_read32(base + MSDC_CFG) | MSDC_CFG_PIO);
+	mmio_write32(base + SDC_CFG,
+		     (mmio_read32(base + SDC_CFG) & ~SDC_CFG_BUSWIDTH_MASK) | SDC_CFG_BUSWIDTH_8BIT);
+	mmio_write32(base + SDC_BLK_NUM, 0U);
+	mmio_write32(base + SDC_ARG, arg);
+
+	rawcmd = MMC_RAWCMD_NODATA(opcode, MMC_RSP_R1);
+	mmio_write32(base + SDC_CMD, rawcmd);
+
+	if (!wait_for_mask_set(base + MSDC_INT, MSDC_INT_CMD_MASK, 400000U)) {
+		uart_puts_all("[mk] msdc: cmd-only timeout op=0x");
+		uart_puthex64_all((uint64_t) opcode);
+		uart_puts_all(" int=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+		uart_puts_all("\r\n");
+		msdc0_reset_host();
+		return 0;
+	}
+	if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_CMDTMO | MSDC_INT_RSPCRCERR)) != 0U) {
+		uart_puts_all("[mk] msdc: cmd-only error op=0x");
+		uart_puthex64_all((uint64_t) opcode);
+		uart_puts_all(" int=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+		uart_puts_all("\r\n");
+		mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+		msdc0_reset_host();
+		return 0;
+	}
+	mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+	return 1;
+}
+
+static int msdc0_read_extcsd(uint8_t *out512)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+	uint32_t rawcmd;
+	uint32_t i;
+
+	if (out512 == 0) {
+		return 0;
+	}
+
+	if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+		msdc0_reset_host();
+		if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+			return 0;
+		}
+	}
+
+	mmio_write32(base + MSDC_INT, 0xffffffffU);
+	mmio_write32(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR);
+	if (!wait_for_mask_clear(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR, 200000U)) {
+		msdc0_reset_host();
+		return 0;
+	}
+
+	mmio_write32(base + MSDC_CFG, mmio_read32(base + MSDC_CFG) | MSDC_CFG_PIO);
+	mmio_write32(base + SDC_CFG,
+		     (mmio_read32(base + SDC_CFG) & ~SDC_CFG_BUSWIDTH_MASK) | SDC_CFG_BUSWIDTH_8BIT);
+	mmio_write32(base + SDC_BLK_NUM, 1U);
+	mmio_write32(base + SDC_ARG, 0U);
+
+	rawcmd = MMC_RAWCMD_READ(MMC_CMD8_SEND_EXT_CSD, MMC_RSP_R1, 512U);
+	mmio_write32(base + SDC_CMD, rawcmd);
+
+	if (!wait_for_mask_set(base + MSDC_INT, MSDC_INT_CMD_MASK, 400000U)) {
+		uart_puts_all("[mk] msdc: extcsd cmd timeout int=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+		uart_puts_all("\r\n");
+		msdc0_reset_host();
+		return 0;
+	}
+	if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_CMDTMO | MSDC_INT_RSPCRCERR)) != 0U) {
+		uart_puts_all("[mk] msdc: extcsd cmd error int=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+		uart_puts_all("\r\n");
+		mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+		msdc0_reset_host();
+		return 0;
+	}
+	mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+
+	for (i = 0; i < 128U; i++) {
+		uint32_t words;
+		uint32_t v;
+		uint32_t spin = 0U;
+
+		do {
+			words = mmio_read32(base + MSDC_FIFOCS) & MSDC_FIFOCS_RXCNT_MASK;
+			if (words != 0U) {
+				break;
+			}
+			if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_DATTMO | MSDC_INT_DATCRCERR)) != 0U) {
+				uart_puts_all("[mk] msdc: extcsd data error int=0x");
+				uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+				uart_puts_all("\r\n");
+				mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
+				msdc0_reset_host();
+				return 0;
+			}
+			if ((spin++ & 0x3fffU) == 0U) {
+				pet_wdt();
+			}
+		} while (spin < 400000U);
+		if (words == 0U) {
+			uart_puts_all("[mk] msdc: extcsd rx timeout int=0x");
+			uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+			uart_puts_all(" fifocs=0x");
+			uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_FIFOCS));
+			uart_puts_all("\r\n");
+			msdc0_reset_host();
+			return 0;
+		}
+
+		v = mmio_read32(base + MSDC_RXDATA);
+		out512[i * 4U + 0U] = (uint8_t) (v & 0xffU);
+		out512[i * 4U + 1U] = (uint8_t) ((v >> 8) & 0xffU);
+		out512[i * 4U + 2U] = (uint8_t) ((v >> 16) & 0xffU);
+		out512[i * 4U + 3U] = (uint8_t) ((v >> 24) & 0xffU);
+	}
+
+	if (!wait_for_mask_set(base + MSDC_INT, MSDC_INT_DATA_MASK, 800000U)) {
+		uart_puts_all("[mk] msdc: extcsd data done timeout int=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+		uart_puts_all("\r\n");
+		msdc0_reset_host();
+		return 0;
+	}
+	if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_DATTMO | MSDC_INT_DATCRCERR)) != 0U) {
+		uart_puts_all("[mk] msdc: extcsd data done error int=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+		uart_puts_all("\r\n");
+		mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
+		msdc0_reset_host();
+		return 0;
+	}
+	mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
+	return 1;
+}
+
+static int msdc0_select_user_area(void)
+{
+	uint8_t extcsd[512];
+	uint8_t partcfg;
+	uint32_t arg;
+
+	if (!msdc0_read_extcsd(extcsd)) {
+		uart_puts_all("[mk] msdc: extcsd read failed\r\n");
+		return 0;
+	}
+
+	partcfg = extcsd[179U];
+	uart_puts_all("[mk] msdc: partcfg=0x");
+	uart_puthex64_all((uint64_t) partcfg);
+	uart_puts_all("\r\n");
+	if ((partcfg & 0x7U) == 0U) {
+		return 1;
+	}
+
+	partcfg &= (uint8_t) ~0x7U;
+	arg = (3U << 24) | (179U << 16) | ((uint32_t) partcfg << 8);
+
+	if (!msdc0_send_cmd_only(MMC_CMD6_SWITCH, arg)) {
+		uart_puts_all("[mk] msdc: cmd6 switch failed\r\n");
+		return 0;
+	}
+
+	if (!wait_for_mask_clear(MTK_MSDC0_BASE + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 400000U)) {
+		uart_puts_all("[mk] msdc: cmd6 busy clear failed\r\n");
+		msdc0_reset_host();
+		return 0;
+	}
+
+	return 1;
+}
+
+static uint32_t le32_read(const uint8_t *p)
+{
+	return (uint32_t) p[0] |
+	       ((uint32_t) p[1] << 8) |
+	       ((uint32_t) p[2] << 16) |
+	       ((uint32_t) p[3] << 24);
+}
+
+static uint64_t le64_read(const uint8_t *p)
+{
+	return (uint64_t) le32_read(p) | ((uint64_t) le32_read(p + 4) << 32);
+}
+
+static int guid_zero_16(const uint8_t *p)
+{
+	uint32_t i;
+
+	for (i = 0; i < 16U; i++) {
+		if (p[i] != 0U) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int bytes_equal(const uint8_t *a, const uint8_t *b, uint32_t len)
+{
+	uint32_t i;
+
+	for (i = 0; i < len; i++) {
+		if (a[i] != b[i]) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int gpt_entry_name_equals(const uint8_t *entry, const char *label)
+{
+	uint32_t i;
+
+	if (entry == 0 || label == 0 || label[0] == '\0') {
+		return 0;
+	}
+
+	for (i = 0; i < 36U; i++) {
+		uint8_t lo = entry[56U + (i * 2U)];
+		uint8_t hi = entry[56U + (i * 2U) + 1U];
+		char c = label[i];
+
+		if (hi != 0U) {
+			return 0;
+		}
+		if (c == '\0') {
+			return lo == 0U;
+		}
+		if ((uint8_t) c != lo) {
+			return 0;
+		}
+	}
+
+	return label[36] == '\0';
+}
+
+static int msdc0_read_sector(uint64_t lba, uint8_t *out512)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+	uint32_t rawcmd;
+	uint32_t i;
+
+	if (out512 == 0 || (lba >> 32) != 0U) {
+		return 0;
+	}
+
+	if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+		msdc0_reset_host();
+		if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+			return 0;
+		}
+	}
+
+	mmio_write32(base + MSDC_INT, 0xffffffffU);
+	mmio_write32(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR);
+	if (!wait_for_mask_clear(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR, 200000U)) {
+		msdc0_reset_host();
+		return 0;
+	}
+
+	mmio_write32(base + MSDC_CFG, mmio_read32(base + MSDC_CFG) | MSDC_CFG_PIO);
+	mmio_write32(base + SDC_CFG,
+		     (mmio_read32(base + SDC_CFG) & ~SDC_CFG_BUSWIDTH_MASK) | SDC_CFG_BUSWIDTH_8BIT);
+	mmio_write32(base + SDC_BLK_NUM, 1U);
+	mmio_write32(base + SDC_ARG, (uint32_t) lba);
+
+	rawcmd = MMC_RAWCMD_READ(MMC_CMD17_READ_SINGLE_BLOCK, MMC_RSP_R1, 512U);
+	mmio_write32(base + SDC_CMD, rawcmd);
+
+	if (!wait_for_mask_set(base + MSDC_INT, MSDC_INT_CMD_MASK, 400000U)) {
+		msdc0_reset_host();
+		return 0;
+	}
+	if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_CMDTMO | MSDC_INT_RSPCRCERR)) != 0U) {
+		mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+		msdc0_reset_host();
+		return 0;
+	}
+	mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+
+	for (i = 0; i < 128U; i++) {
+		uint32_t words;
+		uint32_t v;
+		uint32_t spin = 0U;
+
+		do {
+			words = mmio_read32(base + MSDC_FIFOCS) & MSDC_FIFOCS_RXCNT_MASK;
+			if (words != 0U) {
+				break;
+			}
+			if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_DATTMO | MSDC_INT_DATCRCERR)) != 0U) {
+				mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
+				msdc0_reset_host();
+				return 0;
+			}
+			if ((spin++ & 0x3fffU) == 0U) {
+				pet_wdt();
+			}
+		} while (spin < 400000U);
+		if (words == 0U) {
+			msdc0_reset_host();
+			return 0;
+		}
+
+		v = mmio_read32(base + MSDC_RXDATA);
+		out512[i * 4U + 0U] = (uint8_t) (v & 0xffU);
+		out512[i * 4U + 1U] = (uint8_t) ((v >> 8) & 0xffU);
+		out512[i * 4U + 2U] = (uint8_t) ((v >> 16) & 0xffU);
+		out512[i * 4U + 3U] = (uint8_t) ((v >> 24) & 0xffU);
+	}
+
+	if (!wait_for_mask_set(base + MSDC_INT, MSDC_INT_DATA_MASK, 800000U)) {
+		msdc0_reset_host();
+		return 0;
+	}
+	if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_DATTMO | MSDC_INT_DATCRCERR)) != 0U) {
+		mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
+		msdc0_reset_host();
+		return 0;
+	}
+	mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
+	return 1;
+}
+
+static int stage0_gpt_find_relative(uint64_t base_lba,
+				    const char *label,
+				    uint64_t *out_start_lba,
+				    uint64_t *out_lba_count)
+{
+	uint8_t header[512];
+	uint8_t entry_sector[512];
+	uint64_t entries_lba;
+	uint32_t entry_count;
+	uint32_t entry_size;
+	uint32_t i;
+
+	if (label == 0 || label[0] == '\0' || out_start_lba == 0 || out_lba_count == 0) {
+		return 0;
+	}
+	if (!msdc0_read_sector(base_lba + 1U, header)) {
+		return 0;
+	}
+	if (!bytes_equal(header, (const uint8_t *) "EFI PART", 8U)) {
+		return 0;
+	}
+
+	entry_size = le32_read(header + 84U);
+	entry_count = le32_read(header + 80U);
+	entries_lba = base_lba + le64_read(header + 72U);
+
+	if (entry_size < 128U || entry_size > 512U || entry_count == 0U || entry_count > 256U) {
+		return 0;
+	}
+
+	for (i = 0; i < entry_count; i++) {
+		uint32_t byte_off = i * entry_size;
+		uint64_t lba = entries_lba + (uint64_t) (byte_off / 512U);
+		uint32_t in_sector = byte_off % 512U;
+		const uint8_t *entry;
+		uint64_t first_lba;
+		uint64_t last_lba;
+
+		if (in_sector + entry_size > 512U) {
+			return 0;
+		}
+		if (!msdc0_read_sector(lba, entry_sector)) {
+			return 0;
+		}
+		entry = entry_sector + in_sector;
+		if (guid_zero_16(entry)) {
+			continue;
+		}
+		if (!gpt_entry_name_equals(entry, label)) {
+			continue;
+		}
+
+		first_lba = le64_read(entry + 32U);
+		last_lba = le64_read(entry + 40U);
+		*out_start_lba = base_lba + first_lba;
+		*out_lba_count = (last_lba >= first_lba) ? (last_lba - first_lba + 1U) : 0U;
+		return 1;
+	}
+
+	return 0;
+}
+
+static void discover_peacock_partitions(void)
+{
+	uint8_t header[512];
+	uint8_t entry_sector[512];
+	uint32_t entry_count;
+	uint32_t entry_size;
+	uint64_t entries_lba;
+	uint32_t i;
+	uint64_t boot_lba;
+	uint64_t boot_count;
+	uint64_t root_lba;
+	uint64_t root_count;
+
+	g_peacock_boot_lba = 0U;
+	g_peacock_boot_count = 0U;
+	g_peacock_root_lba = 0U;
+	g_peacock_root_count = 0U;
+	g_peacock_boot_found = 0;
+	g_peacock_root_found = 0;
+
+	if (MK_DEVICE_BOOT_LABEL == 0 && MK_DEVICE_ROOT_LABEL == 0) {
+		return;
+	}
+	if (!msdc0_select_user_area()) {
+		uart_puts_all("[mk] gpt scan: failed to switch user area, trying current area\r\n");
+	}
+	if (!msdc0_read_sector(1U, header)) {
+		uart_puts_all("[mk] gpt scan: primary header missing\r\n");
+		uart_puts_all("[mk] gpt scan: lba1 read failed\r\n");
+		return;
+	}
+	if (!bytes_equal(header, (const uint8_t *) "EFI PART", 8U)) {
+		uart_puts_all("[mk] gpt scan: primary header missing\r\n");
+		uart_puts_all("[mk] gpt scan: lba1[0..7]=0x");
+		uart_puthex64_all(le64_read(header));
+		uart_puts_all("\r\n");
+		return;
+	}
+
+	entry_size = le32_read(header + 84U);
+	entry_count = le32_read(header + 80U);
+	entries_lba = le64_read(header + 72U);
+	if (entry_size < 128U || entry_size > 512U || entry_count == 0U || entry_count > 256U) {
+		uart_puts_all("[mk] gpt scan: unsupported header\r\n");
+		return;
+	}
+
+	boot_lba = 0;
+	boot_count = 0;
+	root_lba = 0;
+	root_count = 0;
+
+	if (MK_DEVICE_BOOT_LABEL != 0 &&
+	    stage0_gpt_find_relative(0U, MK_DEVICE_BOOT_LABEL, &boot_lba, &boot_count)) {
+		g_peacock_boot_lba = boot_lba;
+		g_peacock_boot_count = boot_count;
+		g_peacock_boot_found = 1;
+		uart_puts_all("[mk] boot label top-level ");
+		uart_puts_all(MK_DEVICE_BOOT_LABEL);
+		uart_puts_all(" lba=0x");
+		uart_puthex64_all(boot_lba);
+		uart_puts_all(" count=0x");
+		uart_puthex64_all(boot_count);
+		uart_puts_all("\r\n");
+	}
+	if (MK_DEVICE_ROOT_LABEL != 0 &&
+	    stage0_gpt_find_relative(0U, MK_DEVICE_ROOT_LABEL, &root_lba, &root_count)) {
+		g_peacock_root_lba = root_lba;
+		g_peacock_root_count = root_count;
+		g_peacock_root_found = 1;
+		uart_puts_all("[mk] root label top-level ");
+		uart_puts_all(MK_DEVICE_ROOT_LABEL);
+		uart_puts_all(" lba=0x");
+		uart_puthex64_all(root_lba);
+		uart_puts_all(" count=0x");
+		uart_puthex64_all(root_count);
+		uart_puts_all("\r\n");
+	}
+	if (boot_lba != 0U && root_lba != 0U) {
+		return;
+	}
+
+	for (i = 0; i < entry_count; i++) {
+		uint32_t byte_off = i * entry_size;
+		uint64_t lba = entries_lba + (uint64_t) (byte_off / 512U);
+		uint32_t in_sector = byte_off % 512U;
+		const uint8_t *entry;
+		uint64_t first_lba;
+		uint64_t last_lba;
+		uint64_t child_base;
+		uint64_t child_count;
+
+		if (in_sector + entry_size > 512U) {
+			break;
+		}
+		if (!msdc0_read_sector(lba, entry_sector)) {
+			break;
+		}
+		entry = entry_sector + in_sector;
+		if (guid_zero_16(entry)) {
+			continue;
+		}
+
+		first_lba = le64_read(entry + 32U);
+		last_lba = le64_read(entry + 40U);
+		if (last_lba < first_lba) {
+			continue;
+		}
+		child_base = first_lba;
+		child_count = last_lba - first_lba + 1U;
+		if (child_count <= 34U) {
+			continue;
+		}
+
+		if (boot_lba == 0U && MK_DEVICE_BOOT_LABEL != 0 &&
+		    stage0_gpt_find_relative(child_base, MK_DEVICE_BOOT_LABEL, &boot_lba, &boot_count)) {
+			g_peacock_boot_lba = boot_lba;
+			g_peacock_boot_count = boot_count;
+			g_peacock_boot_found = 1;
+			uart_puts_all("[mk] boot label nested ");
+			uart_puts_all(MK_DEVICE_BOOT_LABEL);
+			uart_puts_all(" base=0x");
+			uart_puthex64_all(child_base);
+			uart_puts_all(" lba=0x");
+			uart_puthex64_all(boot_lba);
+			uart_puts_all(" count=0x");
+			uart_puthex64_all(boot_count);
+			uart_puts_all("\r\n");
+		}
+		if (root_lba == 0U && MK_DEVICE_ROOT_LABEL != 0 &&
+		    stage0_gpt_find_relative(child_base, MK_DEVICE_ROOT_LABEL, &root_lba, &root_count)) {
+			g_peacock_root_lba = root_lba;
+			g_peacock_root_count = root_count;
+			g_peacock_root_found = 1;
+			uart_puts_all("[mk] root label nested ");
+			uart_puts_all(MK_DEVICE_ROOT_LABEL);
+			uart_puts_all(" base=0x");
+			uart_puthex64_all(child_base);
+			uart_puts_all(" lba=0x");
+			uart_puthex64_all(root_lba);
+			uart_puts_all(" count=0x");
+			uart_puthex64_all(root_count);
+			uart_puts_all("\r\n");
+		}
+		if ((MK_DEVICE_BOOT_LABEL == 0 || boot_lba != 0U) &&
+		    (MK_DEVICE_ROOT_LABEL == 0 || root_lba != 0U)) {
+			return;
+		}
+	}
+
+	if (MK_DEVICE_BOOT_LABEL != 0 && boot_lba == 0U) {
+		uart_puts_all("[mk] boot label missing ");
+		uart_puts_all(MK_DEVICE_BOOT_LABEL);
+		uart_puts_all("\r\n");
+	}
+	if (MK_DEVICE_ROOT_LABEL != 0 && root_lba == 0U) {
+		uart_puts_all("[mk] root label missing ");
+		uart_puts_all(MK_DEVICE_ROOT_LABEL);
+		uart_puts_all("\r\n");
+	}
+}
+
+static __attribute__((unused)) int peacock_boot_targets_missing(void)
+{
+	if (MK_DEVICE_BOOT_LABEL != 0 && g_peacock_boot_found == 0) {
+		return 1;
+	}
+	if (MK_DEVICE_ROOT_LABEL != 0 && g_peacock_root_found == 0) {
+		return 1;
+	}
+	return 0;
+}
+
+static __attribute__((unused)) void enter_fastboot_fallback(void)
+{
+	uint32_t heartbeat = 0U;
+	uint32_t spin;
+	uint64_t start_ticks;
+	uint64_t freq;
+	uint64_t timeout_ticks;
+
+	uart_puts_all("[mk] fastboot fallback: bootable labels missing, holding\r\n");
+	freq = read_cntfrq_el0();
+	start_ticks = read_cntpct_el0();
+	timeout_ticks = (freq != 0U) ? ((freq * 10ULL)) : 0ULL;
+	if (MK_DEVICE_HAS_FASTBOOT_USB != 0) {
+		if (mk_stage0_mtk_usb_fastboot_init() == 0) {
+			uart_puts_all("[mk] fastboot fallback: usb ep0 online\r\n");
+			for (;;) {
+				if (timeout_ticks != 0U && (read_cntpct_el0() - start_ticks) >= timeout_ticks) {
+					uart_puts_all("[mk] fastboot fallback: timeout, rebooting recovery\r\n");
+					arm_recovery_wdt();
+					delay_ms_calibrated(50U);
+					trigger_recovery_wdt_reset();
+				}
+				mk_stage0_mtk_usb_fastboot_poll();
+				for (spin = 0; spin < 8192U; spin++) {
+					__asm__ volatile("");
+				}
+				pet_wdt();
+			}
+		}
+		uart_puts_all("[mk] fastboot fallback: usb init failed\r\n");
+	}
+
+	for (;;) {
+		if (timeout_ticks != 0U && (read_cntpct_el0() - start_ticks) >= timeout_ticks) {
+			uart_puts_all("[mk] fastboot fallback: timeout, rebooting recovery\r\n");
+			arm_recovery_wdt();
+			delay_ms_calibrated(50U);
+			trigger_recovery_wdt_reset();
+		}
+		for (spin = 0; spin < 400000U; spin++) {
+			if ((spin & 0x3fffU) == 0U) {
+				pet_wdt();
+			}
+			__asm__ volatile("");
+		}
+		if ((heartbeat++ & 0x0fU) == 0U) {
+			uart_puts_all("[mk] fastboot fallback: alive\r\n");
+		}
+	}
+}
+
 static int write_para_bcb_recovery(void)
 {
 	uint32_t data[128];
@@ -1096,7 +1770,6 @@ static int write_para_bcb_recovery(void)
 		uart_puts_all("[mk] no BCB para LBA configured\r\n");
 		return 0;
 	}
-
 	for (i = 0; i < 128U; i++) {
 		data[i] = 0U;
 	}
@@ -1106,8 +1779,11 @@ static int write_para_bcb_recovery(void)
 	data[3] = 0x00000079U; /* "y" */
 
 	if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
-		uart_puts_all("[mk] BCB write: controller busy\r\n");
-		return 0;
+		msdc0_reset_host();
+		if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+			uart_puts_all("[mk] BCB write: controller busy\r\n");
+			return 0;
+		}
 	}
 
 	mmio_write32(base + MSDC_INT, 0xffffffffU);
@@ -1123,7 +1799,7 @@ static int write_para_bcb_recovery(void)
 	mmio_write32(base + SDC_BLK_NUM, 1U);
 	mmio_write32(base + SDC_ARG, (uint32_t) MK_DEVICE_BCB_PARA_LBA);
 
-	rawcmd = MMC_RAWCMD(MMC_CMD24_WRITE_BLOCK, MMC_RSP_R1, 512U);
+	rawcmd = MMC_RAWCMD_WRITE(MMC_CMD24_WRITE_BLOCK, MMC_RSP_R1, 512U);
 	mmio_write32(base + SDC_CMD, rawcmd);
 
 	if (!wait_for_mask_set(base + MSDC_INT, MSDC_INT_CMD_MASK, 400000U)) {
@@ -1718,8 +2394,12 @@ void mk_payload_main(uint64_t fdt_ptr)
 	}
 
 	uart_puts_all("[mk] payload loop end\r\n");
-	arm_recovery_wdt();
+	discover_peacock_partitions();
 	draw_pattern(&info, fb_fallback_width, fb_fallback_height, fb_fallback_align);
+	if (MK_DEVICE_HAS_FASTBOOT_USB != 0 && peacock_boot_targets_missing()) {
+		enter_fastboot_fallback();
+	}
+	arm_recovery_wdt();
 	delay_ms_calibrated(1500U);
 	trigger_recovery_wdt_reset();
 }

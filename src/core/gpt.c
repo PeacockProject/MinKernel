@@ -12,6 +12,13 @@
 #define GPT_ENTRY_NAME_U16_COUNT 36U
 #define GPT_MAX_ENTRIES 4096U
 
+typedef struct {
+	uint64_t base_lba;
+	uint64_t entries_lba;
+	uint32_t num_entries;
+	uint32_t entry_size;
+} gpt_layout_t;
+
 static uint32_t le32_read(const uint8_t *buf)
 {
 	return (uint32_t) buf[0] |
@@ -56,13 +63,7 @@ static void utf16le_name_to_ascii(const uint8_t *in_u16, char *out, size_t out_l
 	out[j] = '\0';
 }
 
-typedef struct {
-	uint64_t entries_lba;
-	uint32_t num_entries;
-	uint32_t entry_size;
-} gpt_layout_t;
-
-static mk_status_t gpt_read_layout(gpt_layout_t *out)
+static mk_status_t gpt_read_layout_at(uint64_t base_lba, gpt_layout_t *out)
 {
 	uint8_t sector[512];
 	uint32_t header_size;
@@ -76,13 +77,13 @@ static mk_status_t gpt_read_layout(gpt_layout_t *out)
 		return MK_ERR;
 	}
 
-	if (mk_hal_read_blocks(GPT_HEADER_LBA, 1U, sector, sizeof(sector)) != MK_OK) {
-		fprintf(stderr, "mk_gpt: failed reading GPT header\n");
+	if (mk_hal_read_blocks(base_lba + GPT_HEADER_LBA, 1U, sector, sizeof(sector)) != MK_OK) {
+		fprintf(stderr, "mk_gpt: failed reading GPT header @%llu\n",
+			(unsigned long long) (base_lba + GPT_HEADER_LBA));
 		return MK_ERR;
 	}
 
 	if (memcmp(sector, GPT_SIGNATURE, 8) != 0) {
-		fprintf(stderr, "mk_gpt: bad GPT signature\n");
 		return MK_ERR_PARSE;
 	}
 
@@ -92,7 +93,8 @@ static mk_status_t gpt_read_layout(gpt_layout_t *out)
 		return MK_ERR_PARSE;
 	}
 
-	out->entries_lba = le64_read(sector + 72);
+	out->base_lba = base_lba;
+	out->entries_lba = base_lba + le64_read(sector + 72);
 	out->num_entries = le32_read(sector + 80);
 	out->entry_size = le32_read(sector + 84);
 
@@ -136,17 +138,127 @@ static mk_status_t gpt_read_entry(const gpt_layout_t *layout, uint32_t index, ui
 	return MK_OK;
 }
 
-mk_status_t mk_gpt_find_partition(const char *label, mk_partition_t *out_partition)
+static mk_status_t gpt_parse_partition_entry(const uint8_t *entry,
+					     uint64_t lba_bias,
+					     mk_partition_t *out_partition,
+					     char *out_name,
+					     size_t out_name_len)
 {
-	gpt_layout_t layout;
+	char name[80];
+	uint64_t first_lba;
+	uint64_t last_lba;
+
+	if (entry == NULL) {
+		return MK_ERR;
+	}
+	if (guid_is_zero(entry, 16U)) {
+		return MK_ERR_NOT_FOUND;
+	}
+
+	utf16le_name_to_ascii(entry + 56U, name, sizeof(name));
+	first_lba = le64_read(entry + 32U);
+	last_lba = le64_read(entry + 40U);
+
+	if (out_name != NULL && out_name_len != 0U) {
+		size_t len = strlen(name);
+		if (len + 1U > out_name_len) {
+			len = out_name_len - 1U;
+		}
+		memcpy(out_name, name, len);
+		out_name[len] = '\0';
+	}
+
+	if (out_partition != NULL) {
+		out_partition->label = NULL;
+		out_partition->lba_start = lba_bias + first_lba;
+		out_partition->lba_count = (last_lba >= first_lba) ? (last_lba - first_lba + 1U) : 0U;
+	}
+
+	return MK_OK;
+}
+
+static int partition_looks_like_nested_disk(const mk_partition_t *part)
+{
+	return part != NULL && part->lba_count > (GPT_HEADER_LBA + 33U);
+}
+
+static mk_status_t gpt_find_partition_in_layout(const gpt_layout_t *layout,
+						const char *label,
+						uint64_t lba_bias,
+						mk_partition_t *out_partition)
+{
 	uint8_t *entry;
 	uint32_t i;
+
+	if (layout == NULL || label == NULL || out_partition == NULL) {
+		return MK_ERR;
+	}
+
+	entry = (uint8_t *) malloc(layout->entry_size);
+	if (entry == NULL) {
+		return MK_ERR;
+	}
+
+	for (i = 0; i < layout->num_entries; i++) {
+		char name[80];
+		mk_status_t rc = gpt_read_entry(layout, i, entry);
+		if (rc != MK_OK) {
+			free(entry);
+			return rc;
+		}
+		if (gpt_parse_partition_entry(entry, lba_bias, out_partition, name, sizeof(name)) != MK_OK) {
+			continue;
+		}
+		if (strcmp(name, label) != 0) {
+			continue;
+		}
+
+		out_partition->label = label;
+		free(entry);
+		return MK_OK;
+	}
+
+	free(entry);
+	return MK_ERR_NOT_FOUND;
+}
+
+mk_status_t mk_gpt_find_partition_relative(uint64_t base_lba,
+					   const char *label,
+					   mk_partition_t *out_partition)
+{
+	gpt_layout_t layout;
 
 	if (label == NULL || out_partition == NULL) {
 		return MK_ERR;
 	}
 
-	if (gpt_read_layout(&layout) != MK_OK) {
+	if (gpt_read_layout_at(base_lba, &layout) != MK_OK) {
+		return MK_ERR_PARSE;
+	}
+
+	return gpt_find_partition_in_layout(&layout, label, base_lba, out_partition);
+}
+
+mk_status_t mk_gpt_find_partition(const char *label, mk_partition_t *out_partition)
+{
+	gpt_layout_t layout;
+	uint8_t *entry;
+	uint32_t i;
+	mk_status_t rc;
+
+	if (label == NULL || out_partition == NULL) {
+		return MK_ERR;
+	}
+
+	rc = mk_gpt_find_partition_relative(0U, label, out_partition);
+	if (rc == MK_OK) {
+		return MK_OK;
+	}
+	if (rc != MK_ERR_NOT_FOUND) {
+		return rc;
+	}
+
+	if (gpt_read_layout_at(0U, &layout) != MK_OK) {
 		return MK_ERR_PARSE;
 	}
 
@@ -157,30 +269,34 @@ mk_status_t mk_gpt_find_partition(const char *label, mk_partition_t *out_partiti
 
 	for (i = 0; i < layout.num_entries; i++) {
 		char name[80];
-		uint64_t first_lba;
-		uint64_t last_lba;
-		mk_status_t rc = gpt_read_entry(&layout, i, entry);
+		mk_partition_t container;
+
+		rc = gpt_read_entry(&layout, i, entry);
 		if (rc != MK_OK) {
 			free(entry);
 			return rc;
 		}
-		/* Empty entry if partition type GUID is zero. */
-		if (guid_is_zero(entry, 16U)) {
+		if (gpt_parse_partition_entry(entry, 0U, &container, name, sizeof(name)) != MK_OK) {
+			continue;
+		}
+		if (!partition_looks_like_nested_disk(&container)) {
 			continue;
 		}
 
-		utf16le_name_to_ascii(entry + 56U, name, sizeof(name));
-		if (strcmp(name, label) != 0) {
-			continue;
+		rc = mk_gpt_find_partition_relative(container.lba_start, label, out_partition);
+		if (rc == MK_OK) {
+			out_partition->label = label;
+			printf("mk_gpt: found nested %s inside %s (base_lba=%llu)\n",
+			       label,
+			       name[0] != '\0' ? name : "<unnamed>",
+			       (unsigned long long) container.lba_start);
+			free(entry);
+			return MK_OK;
 		}
-
-		first_lba = le64_read(entry + 32U);
-		last_lba = le64_read(entry + 40U);
-		out_partition->label = label;
-		out_partition->lba_start = first_lba;
-		out_partition->lba_count = (last_lba >= first_lba) ? (last_lba - first_lba + 1U) : 0U;
-		free(entry);
-		return MK_OK;
+		if (rc != MK_ERR_NOT_FOUND && rc != MK_ERR_PARSE) {
+			free(entry);
+			return rc;
+		}
 	}
 
 	free(entry);
@@ -194,7 +310,7 @@ mk_status_t mk_gpt_list_partitions(void)
 	uint8_t *entry;
 	uint32_t i;
 
-	if (gpt_read_layout(&layout) != MK_OK) {
+	if (gpt_read_layout_at(0U, &layout) != MK_OK) {
 		return MK_ERR_PARSE;
 	}
 
@@ -210,21 +326,58 @@ mk_status_t mk_gpt_list_partitions(void)
 
 	for (i = 0; i < layout.num_entries; i++) {
 		char name[80];
-		uint64_t first_lba;
-		uint64_t last_lba;
+		mk_partition_t part;
+		gpt_layout_t nested_layout;
+		uint8_t *nested_entry;
+		uint32_t j;
+
 		if (gpt_read_entry(&layout, i, entry) != MK_OK) {
 			break;
 		}
-		if (guid_is_zero(entry, 16U)) {
+		if (gpt_parse_partition_entry(entry, 0U, &part, name, sizeof(name)) != MK_OK) {
 			continue;
 		}
-		first_lba = le64_read(entry + 32U);
-		last_lba = le64_read(entry + 40U);
-		utf16le_name_to_ascii(entry + 56U, name, sizeof(name));
+
 		printf("  - %s (lba=%llu..%llu)\n",
 		       name[0] != '\0' ? name : "<unnamed>",
-		       (unsigned long long) first_lba,
-		       (unsigned long long) last_lba);
+		       (unsigned long long) part.lba_start,
+		       (unsigned long long) (part.lba_count != 0U
+						      ? (part.lba_start + part.lba_count - 1U)
+						      : part.lba_start));
+
+		if (!partition_looks_like_nested_disk(&part) ||
+		    gpt_read_layout_at(part.lba_start, &nested_layout) != MK_OK) {
+			continue;
+		}
+
+		nested_entry = (uint8_t *) malloc(nested_layout.entry_size);
+		if (nested_entry == NULL) {
+			continue;
+		}
+
+		for (j = 0; j < nested_layout.num_entries; j++) {
+			char nested_name[80];
+			mk_partition_t nested_part;
+			if (gpt_read_entry(&nested_layout, j, nested_entry) != MK_OK) {
+				break;
+			}
+			if (gpt_parse_partition_entry(nested_entry,
+						      part.lba_start,
+						      &nested_part,
+						      nested_name,
+						      sizeof(nested_name)) != MK_OK) {
+				continue;
+			}
+			printf("      * %s (sub lba=%llu..%llu, parent=%s)\n",
+			       nested_name[0] != '\0' ? nested_name : "<unnamed>",
+			       (unsigned long long) nested_part.lba_start,
+			       (unsigned long long) (nested_part.lba_count != 0U
+							      ? (nested_part.lba_start + nested_part.lba_count - 1U)
+							      : nested_part.lba_start),
+			       name[0] != '\0' ? name : "<unnamed>");
+		}
+
+		free(nested_entry);
 	}
 
 	free(entry);

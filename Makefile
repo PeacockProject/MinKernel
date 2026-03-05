@@ -38,7 +38,8 @@ STAGE0_KPAYLOAD_OBJS := \
 	$(STAGE0_OUT_DIR)/mtk_gpio.o \
 	$(STAGE0_OUT_DIR)/mtk_i2c.o \
 	$(STAGE0_OUT_DIR)/mtk_dsi.o \
-	$(STAGE0_OUT_DIR)/mtk_pwm.o
+	$(STAGE0_OUT_DIR)/mtk_pwm.o \
+	$(STAGE0_OUT_DIR)/mtk_usb.o
 DEVICE ?= oppo-a16
 DEVICE_PROFILE_MK := devices/$(DEVICE)/profile.mk
 BOOTIMG_OUT_DIR := out/bootimg
@@ -72,8 +73,17 @@ endif
 ifdef BCB_PARA_LBA
 STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_BCB_PARA_LBA=$(BCB_PARA_LBA)
 endif
+ifdef BOOT_LABEL
+STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_BOOT_LABEL=\"$(BOOT_LABEL)\"
+endif
+ifdef ROOT_LABEL
+STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_ROOT_LABEL=\"$(ROOT_LABEL)\"
+endif
 ifdef LCM_BOOT_NAME
 STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_LCM_BOOT_NAME=\"$(LCM_BOOT_NAME)\"
+endif
+ifeq ($(HAS_FASTBOOT_USB),y)
+STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_HAS_FASTBOOT_USB=1
 endif
 
 .PHONY: all clean stage0 stage0-clean stage0-kpayload bootimg-nokernel
@@ -134,6 +144,9 @@ $(STAGE0_OUT_DIR)/mtk_dsi.o: $(STAGE0_DIR)/mtk_dsi.c $(STAGE0_DIR)/mtk_dsi.h $(S
 	$(CLANG) -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -O2 -mgeneral-regs-only -c $< -o $@
 
 $(STAGE0_OUT_DIR)/mtk_pwm.o: $(STAGE0_DIR)/mtk_pwm.c $(STAGE0_DIR)/mtk_pwm.h | $(STAGE0_OUT_DIR)
+	$(CLANG) -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -O2 -mgeneral-regs-only -c $< -o $@
+
+$(STAGE0_OUT_DIR)/mtk_usb.o: $(STAGE0_DIR)/mtk_usb.c $(STAGE0_DIR)/mtk_usb.h | $(STAGE0_OUT_DIR)
 	$(CLANG) -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -O2 -mgeneral-regs-only -c $< -o $@
 
 $(STAGE0_KPAYLOAD_ELF): $(STAGE0_KPAYLOAD_OBJS) $(STAGE0_DIR)/kernel_payload.ld

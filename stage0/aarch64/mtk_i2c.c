@@ -15,9 +15,14 @@
 #define MTK_GPIO_BASE 0x10005000ULL
 #define MTK_GPIO_MODE_BASE 0x0300U
 #define MTK_GPIO_GROUP_STRIDE 0x0010U
+#define MTK_I2C3_BASE 0x11009000ULL
+#define MTK_I2C5_BASE 0x11016000ULL
+
 #define MTK_I2C3_SCL_GPIO 50U
 #define MTK_I2C3_SDA_GPIO 51U
-#define MTK_I2C3_PINMUX_MODE 1U
+#define MTK_I2C5_SCL_GPIO 48U
+#define MTK_I2C5_SDA_GPIO 49U
+#define MTK_I2C_PINMUX_MODE 1U
 
 #define MTK_I2C_DATA_PORT 0x0000U
 #define MTK_I2C_SLAVE_ADDR 0x0004U
@@ -50,7 +55,7 @@
 #define MTK_I2C_HS_VALUE 0x0000U
 #define MTK_I2C_IO_CONFIG_OPEN_DRAIN 0x0003U
 #define MTK_I2C_CLOCK_DIV_VALUE 0x0404U
-#define MTK_I2C_EXT_CONF_VALUE 0x1801U
+#define MTK_I2C_EXT_CONF_VALUE 0x1800U
 #define MTK_I2C_START_TRANSAC 0x0001U
 #define MTK_I2C_RS_MUL_TRIG (1U << 14)
 #define MTK_I2C_MCU_INTR_EN 0x0001U
@@ -128,10 +133,18 @@ static void infracfg_enable_i2c3(void)
 
 static void i2c_prepare(uint64_t base)
 {
+	uint32_t scl_pin = MTK_I2C3_SCL_GPIO;
+	uint32_t sda_pin = MTK_I2C3_SDA_GPIO;
+
+	if (base == MTK_I2C5_BASE) {
+		scl_pin = MTK_I2C5_SCL_GPIO;
+		sda_pin = MTK_I2C5_SDA_GPIO;
+	}
+
 	topckgen_select_i2c_26m();
 	infracfg_enable_i2c3();
-	gpio_set_mode(MTK_I2C3_SCL_GPIO, MTK_I2C3_PINMUX_MODE);
-	gpio_set_mode(MTK_I2C3_SDA_GPIO, MTK_I2C3_PINMUX_MODE);
+	gpio_set_mode(scl_pin, MTK_I2C_PINMUX_MODE);
+	gpio_set_mode(sda_pin, MTK_I2C_PINMUX_MODE);
 
 	reg_write16(base + MTK_I2C_SOFTRESET, MTK_I2C_SOFT_RST);
 	reg_write16(base + MTK_I2C_INTR_MASK, 0U);

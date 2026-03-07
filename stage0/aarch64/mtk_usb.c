@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include "mtk_usb.h"
 #include "mtk_i2c.h"
+#include "mtk_storage.h"
 
 #define MTK_USB0_BASE 0x11200000ULL
 /*
@@ -74,6 +75,17 @@
 #define MUSB_CSR0_FLUSHFIFO 0x0100U
 
 #define MUSB_FIFO_EP0 0x20U
+#define MUSB_FIFO_EP1 0x24U
+
+#define MUSB_TXCSR 0x12U
+#define MUSB_RXCSR 0x16U
+#define MUSB_RXCOUNT 0x18U
+
+#define MUSB_TXCSR_TXPKTRDY 0x0001U
+#define MUSB_TXCSR_FLUSHFIFO 0x0008U
+
+#define MUSB_RXCSR_RXPKTRDY 0x0001U
+#define MUSB_RXCSR_FLUSHFIFO 0x0010U
 
 #define MTK_CLK_CFG_5_SET 0x094U
 #define MTK_CLK_CFG_5_CLR 0x098U
@@ -174,6 +186,9 @@
 
 #define USB_VID_GOOGLE 0x18d1U
 #define USB_PID_FASTBOOT 0x4ee0U
+#define MK_USB_STRING_ASCII_MAX 32U
+#define MK_FASTBOOT_CMD_MAX 64U
+#define MK_FASTBOOT_DOWNLOAD_MAX (32U * 1024U * 1024U)
 
 /* SGM7220 Type-C controller (i2c5 @ 0x47) */
 #define SGM7220_I2C_ADDR 0x47U
@@ -208,6 +223,7 @@ typedef struct {
 	uint32_t poll_count;
 	uint32_t reset_count;
 	uint8_t debug_once;
+	uint8_t ep1_ready;
 } usb_fastboot_state_t;
 
 extern void uart_puts_all(const char *s);
@@ -217,6 +233,23 @@ static usb_fastboot_state_t g_usb_state;
 static uint64_t g_tcpc_i2c_base;
 static uint8_t g_tcpc_addr;
 static uint8_t g_tcpc_ready;
+static uint8_t g_usb_serial_ascii[MK_USB_STRING_ASCII_MAX + 1U] = "GUCINNG6FAVW99OR";
+static uint8_t g_usb_serial_ascii_len = 16U;
+static uint8_t g_usb_string_desc_buf[2U + (MK_USB_STRING_ASCII_MAX * 2U)];
+static uint8_t g_fastboot_cmd_buf[MK_FASTBOOT_CMD_MAX + 1U];
+static uint8_t g_fastboot_resp_buf[MK_FASTBOOT_CMD_MAX];
+static const uint8_t g_fb_okay_version[] = "OKAY0.4";
+static const uint8_t g_fb_okay_product[] = "OKAYMinKernel";
+static const uint8_t g_fb_okay_empty[] = "OKAY";
+static const uint8_t g_fb_okay_raw[] = "OKAYraw";
+static const uint8_t g_fb_okay_no[] = "OKAYno";
+static const uint8_t g_fb_okay_zero[] = "OKAY0";
+static uint8_t g_fastboot_sector_buf[512];
+static uint8_t g_fastboot_download_buf[MK_FASTBOOT_DOWNLOAD_MAX];
+static uint32_t g_fastboot_download_expected;
+static uint32_t g_fastboot_download_received;
+static uint32_t g_fastboot_download_staged_size;
+static uint8_t g_fastboot_download_active;
 
 #define MTK_GPIO_BASE 0x10005000ULL
 #define MTK_GPIO_DIR_BASE 0x0000U
@@ -959,6 +992,11 @@ static void usb_dump_state(const char *tag)
 	uart_puts_all("\r\n");
 }
 
+uint8_t mk_stage0_mtk_usb_fastboot_downloading(void)
+{
+	return g_fastboot_download_active;
+}
+
 static void usb_clock_init(void)
 {
 	volatile uint8_t *top = (volatile uint8_t *) (uintptr_t) MTK_TOPCKGEN_BASE;
@@ -1042,6 +1080,157 @@ static void ep0_stall(volatile uint8_t *base)
 	ep_select(base, 0);
 	mmio_write16(base, MUSB_CSR0, MUSB_CSR0_P_SVDRXPKTRDY | MUSB_CSR0_P_SENDSTALL);
 	uart_puts_all("[mk] usb ep0 stall\r\n");
+}
+
+static uint8_t str_starts_with_lit(const char *s, const char *prefix)
+{
+	uint32_t i = 0U;
+
+	while (prefix[i] != '\0') {
+		if (s[i] != prefix[i]) {
+			return 0U;
+		}
+		i++;
+	}
+	return 1U;
+}
+
+static uint8_t str_eq_lit(const char *s, const char *lit)
+{
+	uint32_t i = 0U;
+
+	while (lit[i] != '\0' && s[i] != '\0') {
+		if (lit[i] != s[i]) {
+			return 0U;
+		}
+		i++;
+	}
+	return (lit[i] == '\0' && s[i] == '\0') ? 1U : 0U;
+}
+
+static uint8_t ascii_len_bounded_char(const char *s, uint8_t max_len)
+{
+	uint8_t n = 0U;
+
+	if (s == 0) {
+		return 0U;
+	}
+	while ((n < max_len) && (s[n] != '\0')) {
+		n++;
+	}
+	return n;
+}
+
+static uint8_t u64_to_hex_ascii(uint64_t value, char *out, uint8_t out_cap)
+{
+	char rev[16];
+	uint8_t rev_len = 0U;
+	uint8_t i;
+
+	if (out == 0 || out_cap < 2U) {
+		return 0U;
+	}
+	if (value == 0U) {
+		out[0] = '0';
+		out[1] = '\0';
+		return 1U;
+	}
+	while (value != 0U && rev_len < (uint8_t) sizeof(rev)) {
+		uint8_t nib = (uint8_t) (value & 0x0fU);
+		rev[rev_len++] = (char) ((nib < 10U) ? ('0' + nib) : ('a' + (nib - 10U)));
+		value >>= 4U;
+	}
+	if ((uint8_t) (rev_len + 1U) > out_cap) {
+		return 0U;
+	}
+	for (i = 0U; i < rev_len; i++) {
+		out[i] = rev[rev_len - 1U - i];
+	}
+	out[rev_len] = '\0';
+	return rev_len;
+}
+
+static uint8_t parse_u64_ascii(const char *s, uint64_t *out)
+{
+	uint64_t value = 0U;
+	uint32_t i = 0U;
+	uint32_t base = 10U;
+
+	if (s == 0 || out == 0) {
+		return 0U;
+	}
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		base = 16U;
+		i = 2U;
+	}
+	if (s[i] == '\0') {
+		return 0U;
+	}
+
+	while (s[i] != '\0') {
+		uint8_t c = (uint8_t) s[i];
+		uint32_t digit;
+
+		if (c >= (uint8_t) '0' && c <= (uint8_t) '9') {
+			digit = (uint32_t) (c - (uint8_t) '0');
+		} else if (base == 16U && c >= (uint8_t) 'a' && c <= (uint8_t) 'f') {
+			digit = (uint32_t) (10U + c - (uint8_t) 'a');
+		} else if (base == 16U && c >= (uint8_t) 'A' && c <= (uint8_t) 'F') {
+			digit = (uint32_t) (10U + c - (uint8_t) 'A');
+		} else {
+			return 0U;
+		}
+		if (digit >= base) {
+			return 0U;
+		}
+		if (value > ((UINT64_MAX - (uint64_t) digit) / (uint64_t) base)) {
+			return 0U;
+		}
+		value = (value * (uint64_t) base) + (uint64_t) digit;
+		i++;
+	}
+
+	*out = value;
+	return 1U;
+}
+
+static uint8_t parse_u32_hex_ascii(const char *s, uint32_t *out)
+{
+	uint64_t value = 0U;
+	uint32_t i = 0U;
+
+	if (s == 0 || out == 0) {
+		return 0U;
+	}
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		i = 2U;
+	}
+	if (s[i] == '\0') {
+		return 0U;
+	}
+
+	while (s[i] != '\0') {
+		uint8_t c = (uint8_t) s[i];
+		uint32_t digit;
+
+		if (c >= (uint8_t) '0' && c <= (uint8_t) '9') {
+			digit = (uint32_t) (c - (uint8_t) '0');
+		} else if (c >= (uint8_t) 'a' && c <= (uint8_t) 'f') {
+			digit = (uint32_t) (10U + c - (uint8_t) 'a');
+		} else if (c >= (uint8_t) 'A' && c <= (uint8_t) 'F') {
+			digit = (uint32_t) (10U + c - (uint8_t) 'A');
+		} else {
+			return 0U;
+		}
+		if (value > ((UINT32_MAX - (uint64_t) digit) >> 4U)) {
+			return 0U;
+		}
+		value = (value << 4U) | (uint64_t) digit;
+		i++;
+	}
+
+	*out = (uint32_t) value;
+	return 1U;
 }
 
 static const uint8_t g_usb_device_desc[] = {
@@ -1137,18 +1326,80 @@ static const uint8_t g_usb_other_speed_desc_fs[] = {
 	0x01, 0x02, 64, 0, 0
 };
 
-static const uint8_t g_usb_string_blob[] = {
-	/* index 0: language (en-US) */
-	4, USB_DT_STRING, 0x09, 0x04,
-	/* index 1: manufacturer */
-	10, USB_DT_STRING, 'O', 0, 'P', 0, 'P', 0, 'O', 0,
-	/* index 2: product */
-	20, USB_DT_STRING, 'M', 0, 'i', 0, 'n', 0, 'K', 0, 'e', 0, 'r', 0, 'n', 0, 'e', 0, 'l', 0,
-	/* index 3: serial */
-	34, USB_DT_STRING,
-	'G', 0, 'U', 0, 'C', 0, 'I', 0, 'N', 0, 'N', 0, 'G', 0, '6', 0,
-	'F', 0, 'A', 0, 'V', 0, 'W', 0, '9', 0, '9', 0, 'O', 0, 'R', 0
-};
+static const uint8_t g_usb_string_lang[] = {4, USB_DT_STRING, 0x09, 0x04};
+static const uint8_t g_usb_mfr_ascii[] = "OPPO";
+static const uint8_t g_usb_prod_ascii[] = "MinKernel";
+
+static uint8_t ascii_len_bounded(const uint8_t *s, uint8_t max_len)
+{
+	uint8_t n = 0U;
+
+	if (s == 0) {
+		return 0U;
+	}
+	while ((n < max_len) && (s[n] != 0U)) {
+		n++;
+	}
+	return n;
+}
+
+static uint8_t ascii_char_allowed(uint8_t c)
+{
+	if (c >= (uint8_t) '0' && c <= (uint8_t) '9') {
+		return 1U;
+	}
+	if (c >= (uint8_t) 'A' && c <= (uint8_t) 'Z') {
+		return 1U;
+	}
+	if (c >= (uint8_t) 'a' && c <= (uint8_t) 'z') {
+		return 1U;
+	}
+	if (c == (uint8_t) '-' || c == (uint8_t) '_' || c == (uint8_t) '.') {
+		return 1U;
+	}
+	return 0U;
+}
+
+static void build_string_desc_ascii(const uint8_t *ascii, uint8_t ascii_len,
+				      const uint8_t **out_desc, uint16_t *out_len)
+{
+	uint8_t i;
+
+	if (ascii_len > MK_USB_STRING_ASCII_MAX) {
+		ascii_len = MK_USB_STRING_ASCII_MAX;
+	}
+	g_usb_string_desc_buf[0] = (uint8_t) (2U + ((uint16_t) ascii_len * 2U));
+	g_usb_string_desc_buf[1] = USB_DT_STRING;
+	for (i = 0U; i < ascii_len; i++) {
+		g_usb_string_desc_buf[2U + (i * 2U)] = ascii[i];
+		g_usb_string_desc_buf[3U + (i * 2U)] = 0U;
+	}
+	*out_desc = g_usb_string_desc_buf;
+	*out_len = g_usb_string_desc_buf[0];
+}
+
+void mk_stage0_mtk_usb_set_serial_ascii(const char *serial)
+{
+	uint8_t i;
+	uint8_t out_len = 0U;
+
+	if (serial == 0) {
+		return;
+	}
+	for (i = 0U; (i < MK_USB_STRING_ASCII_MAX) && (serial[i] != '\0'); i++) {
+		uint8_t c = (uint8_t) serial[i];
+
+		if (ascii_char_allowed(c) == 0U) {
+			break;
+		}
+		g_usb_serial_ascii[out_len++] = c;
+	}
+	if (out_len == 0U) {
+		return;
+	}
+	g_usb_serial_ascii[out_len] = 0U;
+	g_usb_serial_ascii_len = out_len;
+}
 
 static void handle_get_descriptor(volatile uint8_t *base, uint16_t value, uint16_t length)
 {
@@ -1172,33 +1423,19 @@ static void handle_get_descriptor(volatile uint8_t *base, uint16_t value, uint16
 		desc_len = hs_mode ? sizeof(g_usb_other_speed_desc_fs) : sizeof(g_usb_other_speed_desc_hs);
 		break;
 	case USB_DT_STRING:
-		/*
-		 * Resolve string index by walking the blob at runtime.
-		 * Do not use compile-time pointer tables: those become ABS64 entries
-		 * and are not relocated in this stage0 payload.
-		 */
-		if (index <= 3U) {
-			uint16_t off = 0U;
-			uint8_t cur = 0U;
-
-			while (cur < index) {
-				uint8_t l = g_usb_string_blob[off];
-
-				if (l < 2U) {
-					off = 0xffffU;
-					break;
-				}
-				off = (uint16_t) (off + l);
-				cur++;
-			}
-			if (off != 0xffffU) {
-				uint8_t l = g_usb_string_blob[off];
-
-				if (l >= 2U) {
-					desc = g_usb_string_blob + off;
-					desc_len = l;
-				}
-			}
+		if (index == 0U) {
+			desc = g_usb_string_lang;
+			desc_len = sizeof(g_usb_string_lang);
+		} else if (index == 1U) {
+			build_string_desc_ascii(g_usb_mfr_ascii,
+					      ascii_len_bounded(g_usb_mfr_ascii, MK_USB_STRING_ASCII_MAX),
+					      &desc, &desc_len);
+		} else if (index == 2U) {
+			build_string_desc_ascii(g_usb_prod_ascii,
+					      ascii_len_bounded(g_usb_prod_ascii, MK_USB_STRING_ASCII_MAX),
+					      &desc, &desc_len);
+		} else if (index == 3U) {
+			build_string_desc_ascii(g_usb_serial_ascii, g_usb_serial_ascii_len, &desc, &desc_len);
 		}
 		break;
 	case USB_DT_DEVICE_QUALIFIER:
@@ -1312,6 +1549,591 @@ static void handle_setup_packet(volatile uint8_t *base, const usb_setup_packet_t
 	ep0_stall(base);
 }
 
+static void ep1_write_fifo(volatile uint8_t *base, const uint8_t *buf, uint16_t len)
+{
+	uint16_t i;
+
+	for (i = 0; i < len; i++) {
+		mmio_write8(base, MUSB_FIFO_EP1, buf[i]);
+	}
+}
+
+static void ep1_read_fifo(volatile uint8_t *base, uint8_t *buf, uint16_t len)
+{
+	uint16_t i;
+
+	for (i = 0; i < len; i++) {
+		buf[i] = mmio_read8(base, MUSB_FIFO_EP1);
+	}
+}
+
+static void ep1_read_fifo_fast(volatile uint8_t *base, uint8_t *buf, uint16_t len)
+{
+	uint16_t i = 0U;
+
+	while ((uint16_t) (len - i) >= 4U) {
+		uint32_t v = mmio_read32(base, MUSB_FIFO_EP1);
+		buf[i + 0U] = (uint8_t) (v & 0xffU);
+		buf[i + 1U] = (uint8_t) ((v >> 8) & 0xffU);
+		buf[i + 2U] = (uint8_t) ((v >> 16) & 0xffU);
+		buf[i + 3U] = (uint8_t) ((v >> 24) & 0xffU);
+		i = (uint16_t) (i + 4U);
+	}
+	while (i < len) {
+		buf[i++] = mmio_read8(base, MUSB_FIFO_EP1);
+	}
+}
+
+static void ep1_discard_fifo_fast(volatile uint8_t *base, uint16_t len)
+{
+	while (len >= 4U) {
+		(void) mmio_read32(base, MUSB_FIFO_EP1);
+		len = (uint16_t) (len - 4U);
+	}
+	while (len != 0U) {
+		(void) mmio_read8(base, MUSB_FIFO_EP1);
+		len--;
+	}
+}
+
+static int ep1_wait_tx_ready(volatile uint8_t *base)
+{
+	uint32_t wait = 150000U;
+
+	ep_select(base, 1U);
+	while (((mmio_read16(base, MUSB_TXCSR) & MUSB_TXCSR_TXPKTRDY) != 0U) && (wait-- != 0U)) {
+		__asm__ volatile("");
+	}
+	if (wait == 0U) {
+		uart_puts_all("[mk] usb ep1 tx timeout csr=0x");
+		uart_puthex64_all(mmio_read16(base, MUSB_TXCSR));
+		uart_puts_all("\r\n");
+		return -1;
+	}
+	return 0;
+}
+
+static void fastboot_send_raw(volatile uint8_t *base, const uint8_t *buf, uint16_t len)
+{
+	if (buf == 0 || len == 0U) {
+		return;
+	}
+	if (ep1_wait_tx_ready(base) != 0) {
+		uart_puts_all("[mk] fastboot raw drop: ep1 not ready\r\n");
+		return;
+	}
+	ep_select(base, 1U);
+	ep1_write_fifo(base, buf, len);
+	mmio_write16(base, MUSB_TXCSR, MUSB_TXCSR_TXPKTRDY);
+}
+
+static void fastboot_send_response(volatile uint8_t *base, const char *status4, const char *msg)
+{
+	uint16_t pos = 0U;
+	uint8_t i;
+
+	if (status4 == 0) {
+		return;
+	}
+	for (i = 0U; i < 4U && status4[i] != '\0'; i++) {
+		g_fastboot_resp_buf[pos++] = (uint8_t) status4[i];
+	}
+	if (msg != 0) {
+		uint8_t n = ascii_len_bounded_char(msg, (uint8_t) (sizeof(g_fastboot_resp_buf) - pos));
+		for (i = 0U; i < n; i++) {
+			g_fastboot_resp_buf[pos++] = (uint8_t) msg[i];
+		}
+	}
+	uart_puts_all("[mk] fastboot resp len=0x");
+	uart_puthex64_all(pos);
+	uart_puts_all("\r\n");
+	if (ep1_wait_tx_ready(base) != 0) {
+		uart_puts_all("[mk] fastboot resp drop: ep1 not ready\r\n");
+		return;
+	}
+	ep_select(base, 1U);
+	ep1_write_fifo(base, g_fastboot_resp_buf, pos);
+	mmio_write16(base, MUSB_TXCSR, MUSB_TXCSR_TXPKTRDY);
+	uart_puts_all("[mk] fastboot resp queued csr=0x");
+	uart_puthex64_all(mmio_read16(base, MUSB_TXCSR));
+	uart_puts_all("\r\n");
+}
+
+static uint8_t hex_lower_nibble(uint8_t v)
+{
+	v &= 0x0fU;
+	return (uint8_t) ((v < 10U) ? ((uint8_t) '0' + v) : ((uint8_t) 'a' + (v - 10U)));
+}
+
+static void fastboot_send_okay_u32_hex(volatile uint8_t *base, uint32_t value)
+{
+	uint8_t rsp[14];
+	uint32_t shift;
+	uint32_t i = 0U;
+
+	rsp[i++] = (uint8_t) 'O';
+	rsp[i++] = (uint8_t) 'K';
+	rsp[i++] = (uint8_t) 'A';
+	rsp[i++] = (uint8_t) 'Y';
+	rsp[i++] = (uint8_t) '0';
+	rsp[i++] = (uint8_t) 'x';
+	for (shift = 28U; shift <= 28U; shift -= 4U) {
+		rsp[i++] = hex_lower_nibble((uint8_t) ((value >> shift) & 0x0fU));
+		if (shift == 0U) {
+			break;
+		}
+	}
+	fastboot_send_raw(base, rsp, (uint16_t) i);
+}
+
+static void fastboot_send_data_header(volatile uint8_t *base, uint32_t data_len)
+{
+	uint8_t hdr[12];
+	uint32_t shift;
+	uint32_t i = 0U;
+
+	hdr[i++] = (uint8_t) 'D';
+	hdr[i++] = (uint8_t) 'A';
+	hdr[i++] = (uint8_t) 'T';
+	hdr[i++] = (uint8_t) 'A';
+	for (shift = 28U; shift <= 28U; shift -= 4U) {
+		hdr[i++] = hex_lower_nibble((uint8_t) ((data_len >> shift) & 0x0fU));
+		if (shift == 0U) {
+			break;
+		}
+	}
+	fastboot_send_raw(base, hdr, 12U);
+}
+
+static void fastboot_send_bulk(volatile uint8_t *base, const uint8_t *buf, uint32_t len)
+{
+	uint32_t sent = 0U;
+
+	while (sent < len) {
+		uint16_t chunk = (uint16_t) (len - sent);
+
+		if (chunk > 512U) {
+			chunk = 512U;
+		}
+		fastboot_send_raw(base, buf + sent, chunk);
+		sent += chunk;
+	}
+}
+
+static void fastboot_fail_msg(volatile uint8_t *base, const char *msg)
+{
+	fastboot_send_response(base, "FAIL", msg);
+}
+
+static void fastboot_handle_fetch_command(volatile uint8_t *base, const char *arg)
+{
+	char label[MK_FASTBOOT_CMD_MAX + 1U];
+	char numbuf[32];
+	uint32_t label_len = 0U;
+	uint64_t part_lba = 0U;
+	uint64_t part_count = 0U;
+	uint64_t part_size_bytes;
+	uint64_t offset = 0U;
+	uint64_t size = 0U;
+	uint64_t remain;
+	uint64_t lba;
+	uint32_t in_sector;
+	const char *p = arg;
+	uint32_t i;
+
+	if (arg == 0 || arg[0] == '\0') {
+		fastboot_fail_msg(base, "missing partition");
+		return;
+	}
+
+	while (p[label_len] != '\0' && p[label_len] != ':') {
+		label_len++;
+	}
+	if (label_len == 0U || label_len > MK_FASTBOOT_CMD_MAX) {
+		fastboot_fail_msg(base, "bad partition");
+		return;
+	}
+	for (i = 0U; i < label_len; i++) {
+		label[i] = p[i];
+	}
+	label[label_len] = '\0';
+	p += label_len;
+
+	if (*p == ':') {
+		uint32_t n = 0U;
+
+		p++;
+		while (p[n] != '\0' && p[n] != ':') {
+			if (n >= sizeof(numbuf) - 1U) {
+				fastboot_fail_msg(base, "bad offset");
+				return;
+			}
+			numbuf[n] = p[n];
+			n++;
+		}
+		numbuf[n] = '\0';
+		if (parse_u64_ascii(numbuf, &offset) == 0U) {
+			fastboot_fail_msg(base, "bad offset");
+			return;
+		}
+		p += n;
+		if (*p == ':') {
+			n = 0U;
+			p++;
+			while (p[n] != '\0') {
+				if (n >= sizeof(numbuf) - 1U) {
+					fastboot_fail_msg(base, "bad size");
+					return;
+				}
+				numbuf[n] = p[n];
+				n++;
+			}
+			numbuf[n] = '\0';
+			if (parse_u64_ascii(numbuf, &size) == 0U) {
+				fastboot_fail_msg(base, "bad size");
+				return;
+			}
+			p += n;
+		}
+	}
+	if (*p != '\0') {
+		fastboot_fail_msg(base, "bad fetch args");
+		return;
+	}
+
+	if (mk_stage0_storage_prepare() == 0) {
+		fastboot_fail_msg(base, "storage unavailable");
+		return;
+	}
+	if (mk_stage0_storage_find_partition(label, &part_lba, &part_count) == 0) {
+		fastboot_fail_msg(base, "partition not found");
+		return;
+	}
+	if (part_count > (UINT64_MAX / 512U)) {
+		fastboot_fail_msg(base, "partition too large");
+		return;
+	}
+	part_size_bytes = part_count * 512U;
+	if (offset > part_size_bytes) {
+		fastboot_fail_msg(base, "offset too large");
+		return;
+	}
+	remain = part_size_bytes - offset;
+	if (size == 0U) {
+		size = remain;
+	}
+	if (size > remain) {
+		fastboot_fail_msg(base, "size too large");
+		return;
+	}
+	if (size == 0U) {
+		fastboot_fail_msg(base, "empty fetch");
+		return;
+	}
+	if (size > 0xffffffffU) {
+		fastboot_fail_msg(base, "fetch >4g unsupported");
+		return;
+	}
+
+	uart_puts_all("[mk] fastboot fetch part=");
+	uart_puts_all(label);
+	uart_puts_all(" offset=0x");
+	uart_puthex64_all(offset);
+	uart_puts_all(" size=0x");
+	uart_puthex64_all(size);
+	uart_puts_all("\r\n");
+
+	fastboot_send_data_header(base, (uint32_t) size);
+
+	lba = part_lba + (offset >> 9);
+	in_sector = (uint32_t) (offset & 0x1ffU);
+	while (size != 0U) {
+		uint32_t chunk;
+
+		if (mk_stage0_storage_read_sector(lba, g_fastboot_sector_buf) == 0) {
+			fastboot_fail_msg(base, "read failed");
+			return;
+		}
+		chunk = 512U - in_sector;
+		if ((uint64_t) chunk > size) {
+			chunk = (uint32_t) size;
+		}
+		fastboot_send_bulk(base, &g_fastboot_sector_buf[in_sector], chunk);
+		size -= (uint64_t) chunk;
+		lba++;
+		in_sector = 0U;
+	}
+
+	fastboot_send_response(base, "OKAY", "");
+}
+
+static void fastboot_handle_download_command(volatile uint8_t *base, const char *arg)
+{
+	uint32_t bytes = 0U;
+
+	if (parse_u32_hex_ascii(arg, &bytes) == 0U) {
+		fastboot_fail_msg(base, "bad download size");
+		return;
+	}
+	if (bytes > MK_FASTBOOT_DOWNLOAD_MAX) {
+		fastboot_fail_msg(base, "data too large");
+		return;
+	}
+
+	g_fastboot_download_expected = bytes;
+	g_fastboot_download_received = 0U;
+	g_fastboot_download_active = 1U;
+	g_fastboot_download_staged_size = 0U;
+
+	uart_puts_all("[mk] fastboot download bytes=0x");
+	uart_puthex64_all(bytes);
+	uart_puts_all("\r\n");
+
+	fastboot_send_data_header(base, bytes);
+	if (bytes == 0U) {
+		g_fastboot_download_active = 0U;
+		g_fastboot_download_staged_size = 0U;
+		fastboot_send_response(base, "OKAY", "");
+	}
+}
+
+static void fastboot_handle_flash_command(volatile uint8_t *base, const char *label)
+{
+	uint64_t part_lba = 0U;
+	uint64_t part_count = 0U;
+	uint64_t part_bytes = 0U;
+	uint32_t remaining;
+	uint32_t full_sectors;
+	uint64_t lba;
+	const uint8_t *src;
+
+	if (label == 0 || label[0] == '\0') {
+		fastboot_fail_msg(base, "missing partition");
+		return;
+	}
+	if (g_fastboot_download_staged_size == 0U) {
+		fastboot_fail_msg(base, "no image downloaded");
+		return;
+	}
+	if (mk_stage0_storage_prepare() == 0) {
+		fastboot_fail_msg(base, "storage unavailable");
+		return;
+	}
+	if (mk_stage0_storage_find_partition(label, &part_lba, &part_count) == 0) {
+		fastboot_fail_msg(base, "partition not found");
+		return;
+	}
+	if (part_count > (UINT64_MAX / 512U)) {
+		fastboot_fail_msg(base, "partition too large");
+		return;
+	}
+	part_bytes = part_count * 512U;
+	if ((uint64_t) g_fastboot_download_staged_size > part_bytes) {
+		fastboot_fail_msg(base, "image too large");
+		return;
+	}
+
+	uart_puts_all("[mk] fastboot flash part=");
+	uart_puts_all(label);
+	uart_puts_all(" bytes=0x");
+	uart_puthex64_all(g_fastboot_download_staged_size);
+	uart_puts_all("\r\n");
+
+	remaining = g_fastboot_download_staged_size;
+	full_sectors = remaining >> 9;
+	src = g_fastboot_download_buf;
+	lba = part_lba;
+
+	if (full_sectors != 0U) {
+		mk_stage0_storage_pet_wdt();
+		if (mk_stage0_storage_write_sectors(lba, src, full_sectors) == 0) {
+			fastboot_fail_msg(base, "write failed");
+			return;
+		}
+		src += ((uint64_t) full_sectors * 512U);
+		remaining -= (full_sectors << 9);
+		lba += full_sectors;
+	}
+
+	if (remaining != 0U) {
+		uint32_t i;
+		for (i = 0U; i < 512U; i++) {
+			g_fastboot_sector_buf[i] = 0U;
+		}
+		for (i = 0U; i < remaining; i++) {
+			g_fastboot_sector_buf[i] = src[i];
+		}
+		mk_stage0_storage_pet_wdt();
+		if (mk_stage0_storage_write_sector(lba, g_fastboot_sector_buf) == 0) {
+			fastboot_fail_msg(base, "write failed");
+			return;
+		}
+	}
+
+	g_fastboot_download_staged_size = 0U;
+	fastboot_send_response(base, "OKAY", "");
+}
+
+static void fastboot_handle_command(volatile uint8_t *base, const char *cmd)
+{
+	const char *arg;
+	if (cmd == 0) {
+		return;
+	}
+
+	uart_puts_all("[mk] fastboot cmd=");
+	uart_puts_all(cmd);
+	uart_puts_all("\r\n");
+
+	if (str_starts_with_lit(cmd, "getvar:") != 0U) {
+		arg = cmd + 7;
+		if (str_eq_lit(arg, "version") != 0U) {
+			uart_puts_all("[mk] fastboot getvar version\r\n");
+			uart_puts_all("[mk] fastboot send begin version\r\n");
+			fastboot_send_raw(base, g_fb_okay_version, sizeof(g_fb_okay_version) - 1U);
+			uart_puts_all("[mk] fastboot send done version\r\n");
+		} else if (str_eq_lit(arg, "product") != 0U) {
+			uart_puts_all("[mk] fastboot getvar product\r\n");
+			uart_puts_all("[mk] fastboot send begin product\r\n");
+			fastboot_send_raw(base, g_fb_okay_product, sizeof(g_fb_okay_product) - 1U);
+			uart_puts_all("[mk] fastboot send done product\r\n");
+		} else if (str_eq_lit(arg, "serialno") != 0U) {
+			uart_puts_all("[mk] fastboot getvar serialno\r\n");
+			uart_puts_all("[mk] fastboot send begin serial\r\n");
+			fastboot_send_response(base, "OKAY", (const char *) g_usb_serial_ascii);
+			uart_puts_all("[mk] fastboot send done serial\r\n");
+		} else if (str_eq_lit(arg, "max-download-size") != 0U) {
+			uart_puts_all("[mk] fastboot getvar max-download-size\r\n");
+			fastboot_send_okay_u32_hex(base, MK_FASTBOOT_DOWNLOAD_MAX);
+		} else if (str_eq_lit(arg, "max-fetch-size") != 0U) {
+			uint64_t storage_bytes = 0U;
+			uint32_t max_fetch = 0xffffffffU;
+
+			uart_puts_all("[mk] fastboot getvar max-fetch-size\r\n");
+			if (mk_stage0_storage_capacity_bytes(&storage_bytes) != 0) {
+				max_fetch = (storage_bytes > 0xffffffffULL) ? 0xffffffffU : (uint32_t) storage_bytes;
+			}
+			uart_puts_all("[mk] fastboot max-fetch-size=0x");
+			uart_puthex64_all(max_fetch);
+			uart_puts_all("\r\n");
+			fastboot_send_okay_u32_hex(base, max_fetch);
+		} else if (str_starts_with_lit(arg, "partition-size:") != 0U) {
+			const char *label = arg + 15;
+			uint64_t part_lba = 0U;
+			uint64_t part_count = 0U;
+			uint64_t part_bytes = 0U;
+			char size_ascii[24];
+
+			if (label[0] == '\0') {
+				fastboot_send_response(base, "OKAY", "");
+				return;
+			}
+			if (mk_stage0_storage_prepare() != 0 &&
+			    mk_stage0_storage_find_partition(label, &part_lba, &part_count) != 0 &&
+			    part_count <= (UINT64_MAX / 512U)) {
+				part_bytes = part_count * 512U;
+			}
+			if (u64_to_hex_ascii(part_bytes, size_ascii, (uint8_t) sizeof(size_ascii)) == 0U) {
+				fastboot_send_response(base, "OKAY", "");
+			} else {
+				fastboot_send_response(base, "OKAY", size_ascii);
+			}
+		} else if (str_starts_with_lit(arg, "partition-type:") != 0U) {
+			uart_puts_all("[mk] fastboot getvar partition-type\r\n");
+			uart_puts_all("[mk] fastboot send begin parttype\r\n");
+			fastboot_send_raw(base, g_fb_okay_raw, sizeof(g_fb_okay_raw) - 1U);
+			uart_puts_all("[mk] fastboot send done parttype\r\n");
+		} else if (str_starts_with_lit(arg, "has-slot:") != 0U) {
+			uart_puts_all("[mk] fastboot getvar has-slot\r\n");
+			fastboot_send_raw(base, g_fb_okay_no, sizeof(g_fb_okay_no) - 1U);
+		} else if (str_starts_with_lit(arg, "is-logical:") != 0U) {
+			uart_puts_all("[mk] fastboot getvar is-logical\r\n");
+			fastboot_send_raw(base, g_fb_okay_no, sizeof(g_fb_okay_no) - 1U);
+		} else if (str_eq_lit(arg, "slot-count") != 0U) {
+			uart_puts_all("[mk] fastboot getvar slot-count\r\n");
+			fastboot_send_raw(base, g_fb_okay_zero, sizeof(g_fb_okay_zero) - 1U);
+		} else if (str_eq_lit(arg, "is-userspace") != 0U) {
+			uart_puts_all("[mk] fastboot getvar is-userspace\r\n");
+			fastboot_send_raw(base, g_fb_okay_no, sizeof(g_fb_okay_no) - 1U);
+		} else {
+			uart_puts_all("[mk] fastboot getvar unknown\r\n");
+			uart_puts_all("[mk] fastboot send begin unknown\r\n");
+			fastboot_send_raw(base, g_fb_okay_empty, sizeof(g_fb_okay_empty) - 1U);
+			uart_puts_all("[mk] fastboot send done unknown\r\n");
+		}
+		return;
+	}
+
+	if (str_starts_with_lit(cmd, "fetch:") != 0U) {
+		fastboot_handle_fetch_command(base, cmd + 6);
+		return;
+	}
+
+	if (str_starts_with_lit(cmd, "download:") != 0U) {
+		fastboot_handle_download_command(base, cmd + 9);
+		return;
+	}
+	if (str_starts_with_lit(cmd, "flash:") != 0U) {
+		fastboot_handle_flash_command(base, cmd + 6);
+		return;
+	}
+	if (str_starts_with_lit(cmd, "erase:") != 0U) {
+		fastboot_send_response(base, "FAIL", "erase unsupported");
+		return;
+	}
+	if (str_eq_lit(cmd, "reboot") != 0U) {
+		fastboot_send_response(base, "OKAY", "");
+		return;
+	}
+	if (str_eq_lit(cmd, "reboot-bootloader") != 0U) {
+		fastboot_send_response(base, "OKAY", "");
+		return;
+	}
+	if (str_eq_lit(cmd, "continue") != 0U) {
+		fastboot_send_response(base, "OKAY", "");
+		return;
+	}
+
+	fastboot_send_response(base, "FAIL", "unknown command");
+}
+
+static void usb_fastboot_ep1_init(volatile uint8_t *base)
+{
+	uint16_t maxp = ((mmio_read8(base, MUSB_POWER) & MUSB_POWER_HSMODE) != 0U) ? 512U : 64U;
+	uint16_t txfifo_add = 8U;
+	uint16_t txfifo_sz_code = (maxp == 512U) ? 6U : 3U;
+	uint16_t tx_units = (uint16_t) (maxp / 8U);
+	uint16_t rxfifo_add = (uint16_t) (txfifo_add + tx_units);
+
+	ep_select(base, 1U);
+	mmio_write16(base, MUSB_TXMAXP, maxp);
+	mmio_write16(base, MUSB_RXMAXP, maxp);
+	mmio_write8(base, MUSB_TXFIFOSZ, (uint8_t) txfifo_sz_code);
+	mmio_write8(base, MUSB_RXFIFOSZ, (uint8_t) txfifo_sz_code);
+	mmio_write16(base, MUSB_TXFIFOADD, txfifo_add);
+	mmio_write16(base, MUSB_RXFIFOADD, rxfifo_add);
+
+	/* Flush stale data after reset/config changes. */
+	mmio_write16(base, MUSB_TXCSR, MUSB_TXCSR_FLUSHFIFO);
+	mmio_write16(base, MUSB_TXCSR, MUSB_TXCSR_FLUSHFIFO);
+	mmio_write16(base, MUSB_TXCSR, 0U);
+	mmio_write16(base, MUSB_RXCSR, MUSB_RXCSR_FLUSHFIFO);
+	mmio_write16(base, MUSB_RXCSR, MUSB_RXCSR_FLUSHFIFO);
+	mmio_write16(base, MUSB_RXCSR, 0U);
+
+	mmio_write16(base, MUSB_INTRTXE, 0x0003U); /* EP0 + EP1 IN */
+	mmio_write16(base, MUSB_INTRRXE, 0x0002U); /* EP1 OUT */
+	g_usb_state.ep1_ready = 1U;
+
+	uart_puts_all("[mk] fastboot ep1 maxp=0x");
+	uart_puthex64_all(maxp);
+	uart_puts_all(" txadd=0x");
+	uart_puthex64_all(txfifo_add);
+	uart_puts_all(" rxadd=0x");
+	uart_puthex64_all(rxfifo_add);
+	uart_puts_all("\r\n");
+}
+
 int mk_stage0_mtk_usb_fastboot_init(void)
 {
 	volatile uint8_t *base = usb_regs();
@@ -1326,6 +2148,11 @@ int mk_stage0_mtk_usb_fastboot_init(void)
 	g_usb_state.poll_count = 0;
 	g_usb_state.reset_count = 0;
 	g_usb_state.debug_once = 0;
+	g_usb_state.ep1_ready = 0;
+	g_fastboot_download_expected = 0U;
+	g_fastboot_download_received = 0U;
+	g_fastboot_download_staged_size = 0U;
+	g_fastboot_download_active = 0U;
 
 	/* Preboot CC/USB policy cannot be trusted in stage0; configure it here. */
 	usb_try_force_typec_sink_sgm7220();
@@ -1397,6 +2224,8 @@ void mk_stage0_mtk_usb_fastboot_poll(void)
 	uint8_t int_usb;
 	uint16_t intrtxe;
 	uint16_t int_tx;
+	uint16_t intrrxe;
+	uint16_t int_rx;
 	uint16_t csr0;
 
 	if (g_usb_state.started == 0U) {
@@ -1424,6 +2253,11 @@ void mk_stage0_mtk_usb_fastboot_poll(void)
 	if (int_tx != 0U) {
 		mmio_write16(base, MUSB_INTRTX, int_tx);
 	}
+	intrrxe = mmio_read16(base, MUSB_INTRRXE);
+	int_rx = (uint16_t) (mmio_read16(base, MUSB_INTRRX) & intrrxe);
+	if (int_rx != 0U) {
+		mmio_write16(base, MUSB_INTRRX, int_rx);
+	}
 
 	if ((int_usb & MUSB_INTR_RESET) != 0U) {
 		uint8_t power;
@@ -1433,10 +2267,15 @@ void mk_stage0_mtk_usb_fastboot_poll(void)
 		g_usb_state.address = 0;
 		g_usb_state.pending_address = 0;
 		g_usb_state.address_pending = 0;
+		g_fastboot_download_expected = 0U;
+		g_fastboot_download_received = 0U;
+		g_fastboot_download_staged_size = 0U;
+		g_fastboot_download_active = 0U;
 
 		/* Re-arm device-mode interrupt/mode state after bus reset. */
 		mmio_write16(base, MUSB_INTRRXE, 0x0000U);
 		mmio_write16(base, MUSB_INTRTXE, 0x0001U);
+		g_usb_state.ep1_ready = 0U;
 		mmio_write8(base, MUSB_INTRUSBE,
 			    (uint8_t) (MUSB_INTR_SUSPEND |
 				       MUSB_INTR_RESUME |
@@ -1515,6 +2354,74 @@ void mk_stage0_mtk_usb_fastboot_poll(void)
 		uart_puts_all("\r\n");
 	}
 
+	if (g_usb_state.configured != 0U && g_usb_state.ep1_ready == 0U) {
+		usb_fastboot_ep1_init(base);
+	}
+
+	if (g_usb_state.ep1_ready != 0U) {
+		uint16_t rxcsr;
+		uint16_t rxcount;
+		uint32_t ep1_loops = 0U;
+
+		ep_select(base, 1U);
+		rxcsr = mmio_read16(base, MUSB_RXCSR);
+		while (((rxcsr & MUSB_RXCSR_RXPKTRDY) != 0U) && (ep1_loops < 8U)) {
+			rxcount = (uint16_t) (mmio_read16(base, MUSB_RXCOUNT) & 0x1fffU);
+			if (g_fastboot_download_active != 0U) {
+				uint32_t remaining = g_fastboot_download_expected - g_fastboot_download_received;
+				uint16_t consume = rxcount;
+
+				if ((uint32_t) consume > remaining) {
+					consume = (uint16_t) remaining;
+				}
+				if (consume != 0U) {
+					ep1_read_fifo_fast(base,
+							   g_fastboot_download_buf + g_fastboot_download_received,
+							   consume);
+				}
+				if (rxcount > consume) {
+					ep1_discard_fifo_fast(base, (uint16_t) (rxcount - consume));
+				}
+				mmio_write16(base, MUSB_RXCSR, 0U);
+
+				g_fastboot_download_received += consume;
+				if (consume != rxcount || g_fastboot_download_received > g_fastboot_download_expected) {
+					g_fastboot_download_active = 0U;
+					g_fastboot_download_expected = 0U;
+					g_fastboot_download_received = 0U;
+					g_fastboot_download_staged_size = 0U;
+					fastboot_fail_msg(base, "download overflow");
+				} else if (g_fastboot_download_received == g_fastboot_download_expected) {
+					g_fastboot_download_active = 0U;
+					g_fastboot_download_staged_size = g_fastboot_download_expected;
+					uart_puts_all("[mk] fastboot download complete bytes=0x");
+					uart_puthex64_all(g_fastboot_download_staged_size);
+					uart_puts_all("\r\n");
+					fastboot_send_response(base, "OKAY", "");
+				}
+			} else {
+				uart_puts_all("[mk] fastboot ep1 rx count=0x");
+				uart_puthex64_all(rxcount);
+				uart_puts_all(" csr=0x");
+				uart_puthex64_all(rxcsr);
+				uart_puts_all("\r\n");
+				if (rxcount > MK_FASTBOOT_CMD_MAX) {
+					rxcount = MK_FASTBOOT_CMD_MAX;
+				}
+				ep1_read_fifo(base, g_fastboot_cmd_buf, rxcount);
+				g_fastboot_cmd_buf[rxcount] = 0U;
+				/*
+				 * For EP1 OUT, clear RXPKTRDY by writing a clean RXCSR value.
+				 * Avoid read-modify-write of implementation-defined status bits.
+				 */
+				mmio_write16(base, MUSB_RXCSR, 0U);
+				fastboot_handle_command(base, (const char *) g_fastboot_cmd_buf);
+			}
+			rxcsr = mmio_read16(base, MUSB_RXCSR);
+			ep1_loops++;
+		}
+	}
+
 	/*
 	 * Commit deferred SET_ADDRESS once status stage has drained.
 	 */
@@ -1527,5 +2434,9 @@ void mk_stage0_mtk_usb_fastboot_poll(void)
 		uart_puts_all("[mk] usb setaddr commit=0x");
 		uart_puthex64_all(g_usb_state.address);
 		uart_puts_all("\r\n");
+	}
+
+	if (g_usb_state.configured != 0U && g_usb_state.ep1_ready == 0U) {
+		usb_fastboot_ep1_init(base);
 	}
 }

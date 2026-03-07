@@ -632,7 +632,7 @@ static void usb_wait_typec_attach_sgm7220(void)
 		return;
 	}
 
-	for (loops = 0U; loops < 400U; loops++) {
+	for (loops = 0U; loops < 50U; loops++) {
 		if (usb_sgm7220_read_reg8(g_tcpc_i2c_base, g_tcpc_addr, SGM7220_REG_INT, &reg_int) == 0 &&
 		    usb_sgm7220_read_reg8(g_tcpc_i2c_base, g_tcpc_addr, SGM7220_REG_MOD, &reg_mod) == 0) {
 			uint8_t attach = (uint8_t) ((reg_int >> 6U) & 0x03U);

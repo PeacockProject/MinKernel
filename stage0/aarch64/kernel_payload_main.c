@@ -102,6 +102,8 @@ typedef struct {
 #define MSDC_CFG_CKMOD_MASK (0x7U << 16)
 /* CKDIV=7, CKMOD=0: SDR divider mode, source_clock/16 (~12 MHz from 200 MHz) */
 #define MSDC_CFG_CKDIV_SLOW (0x07U << 8)
+/* CKDIV=1, CKMOD=0: SDR divider mode, source_clock/4 (~50 MHz from 200 MHz, HS52) */
+#define MSDC_CFG_CKDIV_HS52 (0x01U << 8)
 /* Mask to preserve only bits [7:0] (MODE, RST, PIO, CKSTB) when resetting clock */
 #define MSDC_CFG_LOWER_MASK 0x000000FFU
 #define MSDC_FIFOCS_RXCNT_MASK 0xffU
@@ -148,6 +150,7 @@ typedef struct {
 #define EXT_CSD_HC_ERASE_GRP_SIZE 224U
 #define EXT_CSD_WP_GRP_SIZE 35U
 #define EXT_CSD_BUS_WIDTH 183U
+#define EXT_CSD_HS_TIMING 185U
 #define EXT_CSD_GENERIC_CMD6_TIME 248U
 #define EXT_CSD_CACHE_SIZE 249U
 
@@ -2620,10 +2623,10 @@ static int msdc0_go_idle_reinit(void)
 	 * speed mode (max 26 MHz SDR).  LK configured HS200 (~200 MHz), which
 	 * causes MSDC_INT_DATCRCERR on any subsequent data transfer.
 	 * CKMOD=0 (SDR divider), CKDIV=7 → source_clk/16 ≈ 12 MHz at 200 MHz.
-	 * This speed is safe for both default speed mode and the HS data
-	 * transfers needed for EXT_CSD reads and sector writes that follow.
-	 * LK reinitializes to HS200 on the next full reboot; MK does not need
-	 * to restore the original speed.
+	 * This speed is safe for CMD0 and the init sequence that follows.
+	 * After bus width is restored we switch the card to HS52 (EXT_CSD[185]=1)
+	 * and raise the host clock to ~50 MHz (CKDIV=1).  Without this restore,
+	 * a 230 KB flash takes ~2 s at 12 MHz instead of ~100 ms at 50 MHz.
 	 */
 	cfg = mmio_read32(base + MSDC_CFG);
 	uart_puts_all("[mk] msdc: go_idle: msdc_cfg=0x");
@@ -2664,8 +2667,15 @@ static int msdc0_go_idle_reinit(void)
 	 * Arg = 0x40FF8080: sector addressing + all standard voltage ranges.
 	 * Response type = R3 (no CRC on R3, MSDC treats it like R1).
 	 */
+	/*
+	 * Poll CMD1 up to 50000 iterations.  JESD84 requires the card to
+	 * assert OCR bit 31 within 1 s of the first CMD1.  At ~20 µs per
+	 * iteration (12 MHz CMD line + host overhead) that is ~1 s of coverage.
+	 * The previous 1000-iteration limit (~23 ms) was too short when the VCC
+	 * cycle is calibrated to the correct 50 ms off + 50 ms on.
+	 */
 	ocr = 0U;
-	for (i = 0U; i < 1000U; i++) {
+	for (i = 0U; i < 50000U; i++) {
 		if (!msdc0_send_cmd_raw(1U, 0x40FF8080U, 3U, &ocr)) {
 			uart_puts_all("[mk] msdc: go_idle: CMD1 failed\r\n");
 			return 0;
@@ -2713,10 +2723,45 @@ static int msdc0_go_idle_reinit(void)
 		return 0;
 	}
 
+	/*
+	 * Switch card to High Speed mode (HS_TIMING=1) then raise host clock
+	 * to CKDIV=1 (~50 MHz).  Must set card side first, then host clock.
+	 * HS52 does not require tuning (unlike HS200/HS400).
+	 */
+	if (!msdc0_switch_extcsd_byte(EXT_CSD_HS_TIMING, 0x01U, 2000U)) {
+		uart_puts_all("[mk] msdc: go_idle: hs_timing switch failed (non-fatal)\r\n");
+	} else {
+		uint32_t hs_cfg = (mmio_read32(base + MSDC_CFG) & MSDC_CFG_LOWER_MASK) | MSDC_CFG_CKDIV_HS52;
+		mmio_write32(base + MSDC_CFG, hs_cfg);
+		for (i = 0U; i < 200000U; i++) {
+			if ((mmio_read32(base + MSDC_CFG) & MSDC_CFG_CKSTB) != 0U) {
+				break;
+			}
+		}
+		uart_puts_all("[mk] msdc: go_idle: clock HS52 cfg=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_CFG));
+		uart_puts_all("\r\n");
+	}
+
 	/* Restore CMDQ=off and PARTITION_CONFIG=user area. */
 	if (!msdc0_select_user_area()) {
 		uart_puts_all("[mk] msdc: go_idle: select user area failed\r\n");
 		return 0;
+	}
+
+	/*
+	 * Re-enable write cache.  CMD0 resets EXT_CSD to defaults; CACHE_CTRL[33]
+	 * bit0 (CACHE_EN) defaults to 0 (disabled).  Without cache, the eMMC
+	 * programs NAND inline per-sector during CMD25 (~4 ms/sector → ~2 s for
+	 * 484 sectors).  With cache enabled, data is buffered in the card's DRAM
+	 * and NAND programming is deferred to the FLUSH_CACHE command already
+	 * issued at the end of every flash operation.
+	 * EXT_CSD[33] CACHE_CTRL: bit 0 = CACHE_EN.
+	 */
+	if (!msdc0_switch_extcsd_byte(EXT_CSD_CACHE_CTRL, 0x01U, 2000U)) {
+		uart_puts_all("[mk] msdc: go_idle: cache enable failed (non-fatal)\r\n");
+	} else {
+		uart_puts_all("[mk] msdc: go_idle: cache enabled\r\n");
 	}
 
 	uart_puts_all("[mk] msdc: go_idle: reinit complete\r\n");

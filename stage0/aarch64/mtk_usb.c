@@ -233,6 +233,51 @@ typedef struct {
 extern void uart_puts_all(const char *s);
 extern void uart_puthex64_all(uint64_t v);
 
+static uint64_t mk_rd_cntpct(void)
+{
+	uint64_t v;
+	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
+	return v;
+}
+
+static uint64_t mk_rd_cntfrq(void)
+{
+	uint64_t v;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+	return v;
+}
+
+/* Calibrated delay using the ARM system counter (accurate regardless of CPU clock). */
+static void mk_delay_ms(uint32_t ms)
+{
+	uint64_t freq = mk_rd_cntfrq();
+	uint64_t start = mk_rd_cntpct();
+	uint64_t ticks;
+
+	if (freq == 0U) {
+		return;
+	}
+	ticks = (freq * (uint64_t) ms) / 1000ULL;
+	while ((mk_rd_cntpct() - start) < ticks) {
+		__asm__ volatile("");
+	}
+}
+
+/* Print elapsed ms since 'start_ct' using the system counter. */
+static void mk_print_elapsed_ms(uint64_t start_ct, const char *label)
+{
+	uint64_t freq = mk_rd_cntfrq();
+	uint64_t elapsed = mk_rd_cntpct() - start_ct;
+	uint64_t ms;
+
+	ms = (freq != 0U) ? ((elapsed * 1000ULL) / freq) : 0ULL;
+	uart_puts_all("[mk] t+");
+	uart_puthex64_all(ms);
+	uart_puts_all("ms ");
+	uart_puts_all(label);
+	uart_puts_all("\r\n");
+}
+
 static usb_fastboot_state_t g_usb_state;
 static uint64_t g_tcpc_i2c_base;
 static uint8_t g_tcpc_addr;
@@ -243,7 +288,7 @@ static uint8_t g_usb_string_desc_buf[2U + (MK_USB_STRING_ASCII_MAX * 2U)];
 static uint8_t g_fastboot_cmd_buf[MK_FASTBOOT_CMD_MAX + 1U];
 static uint8_t g_fastboot_resp_buf[MK_FASTBOOT_CMD_MAX];
 static const uint8_t g_fb_okay_version[] = "OKAY0.4";
-static const uint8_t g_fb_okay_product[] = "OKAYMinKernel";
+static const uint8_t g_fb_okay_product[] = "OKAYMimKermel23";
 static const uint8_t g_fb_okay_empty[] = "OKAY";
 static const uint8_t g_fb_okay_raw[] = "OKAYraw";
 static const uint8_t g_fb_okay_no[] = "OKAYno";
@@ -857,12 +902,11 @@ static void emmc_vcc_cycle(void)
 	}
 	uart_puts_all("[mk] msdc: vemc off\r\n");
 
-	/* Hold VCC low for ~20 ms so the eMMC de-powers and clears all per-group
-	 * Power-On WP state.  Spin count is a conservative ~20 ms at ~1 GHz
-	 * (empirically: VUSB33 settle loops run at similar rates). */
-	for (volatile uint32_t i = 0U; i < 2000000U; i++) {
-		__asm__ volatile("");
-	}
+	/* Hold VCC low for 50 ms.  The VEMC output capacitor (up to ~100 µF)
+	 * needs ~25 ms to discharge through the eMMC load.  Previously uncalibrated
+	 * spin loops ran for 300-600 ms at the effective CPU/cache speed; 50 ms is
+	 * sufficient for full de-powering with a conservative margin. */
+	mk_delay_ms(50U);
 
 	/* Re-enable VEMC. */
 	regv |= (uint16_t) (1U << MT6357_RG_LDO_VEMC_EN_BIT);
@@ -872,11 +916,10 @@ static void emmc_vcc_cycle(void)
 	}
 	uart_puts_all("[mk] msdc: vemc on\r\n");
 
-	/* Wait ~10 ms for VEMC to stabilize and the eMMC to complete its
-	 * internal power-on reset before the caller issues CMD1. */
-	for (volatile uint32_t i = 0U; i < 1000000U; i++) {
-		__asm__ volatile("");
-	}
+	/* Wait 50 ms for VEMC to stabilize and the eMMC to complete its
+	 * internal power-on reset.  JESD84 requires CMD1 be issued within 1 s
+	 * of CMD0, but the card's power-on reset takes 10-50 ms in practice. */
+	mk_delay_ms(50U);
 
 	uart_puts_all("[mk] msdc: vcc cycle done\r\n");
 }
@@ -2017,7 +2060,6 @@ static void fastboot_handle_flash_command(volatile uint8_t *base, const char *la
 	uint64_t part_count = 0U;
 	uint64_t part_bytes = 0U;
 	uint32_t remaining;
-	uint32_t sector_index = 0U;
 	uint64_t lba;
 	const uint8_t *src;
 
@@ -2061,31 +2103,35 @@ static void fastboot_handle_flash_command(volatile uint8_t *base, const char *la
 	 * re-initialize the eMMC.  msdc0_go_idle_reinit() (called inside
 	 * mk_stage0_storage_clr_write_prot_range) handles the post-VCC CMD1
 	 * polling and card bring-up. */
-	emmc_vcc_cycle();
-	mk_stage0_storage_clr_write_prot_range(part_lba,
-	    (uint64_t) g_fastboot_download_staged_size / 512U + 1U);
+	{
+		uint64_t t0 = mk_rd_cntpct();
+		emmc_vcc_cycle();
+		mk_print_elapsed_ms(t0, "vcc_cycle");
+		mk_stage0_storage_clr_write_prot_range(part_lba,
+		    (uint64_t) g_fastboot_download_staged_size / 512U + 1U);
+		mk_print_elapsed_ms(t0, "reinit");
+	}
 
 	remaining = g_fastboot_download_staged_size;
 	src = g_fastboot_download_buf;
 	lba = part_lba;
 
-	while (remaining >= 512U) {
-		if ((sector_index & 0x1fU) == 0U) {
-			uart_puts_all("[mk] fastboot flash sector=0x");
-			uart_puthex64_all((uint64_t) sector_index);
-			uart_puts_all(" lba=0x");
-			uart_puthex64_all(lba);
-			uart_puts_all("\r\n");
-		}
+	uart_puts_all("[mk] fastboot flash lba=0x");
+	uart_puthex64_all(lba);
+	uart_puts_all("\r\n");
+
+	if (remaining >= 512U) {
+		uint64_t tw = mk_rd_cntpct();
+		uint32_t full_sectors = remaining / 512U;
 		mk_stage0_storage_pet_wdt();
-		if (mk_stage0_storage_write_sector(lba, src) == 0) {
+		if (mk_stage0_storage_write_sectors(lba, src, full_sectors) == 0) {
 			fastboot_fail_msg(base, "write failed");
 			return;
 		}
-		src += 512U;
-		remaining -= 512U;
-		lba++;
-		sector_index++;
+		mk_print_elapsed_ms(tw, "write");
+		lba += (uint64_t) full_sectors;
+		src += (uint64_t) full_sectors * 512U;
+		remaining -= full_sectors * 512U;
 	}
 
 	if (remaining != 0U) {
@@ -2104,10 +2150,14 @@ static void fastboot_handle_flash_command(volatile uint8_t *base, const char *la
 	}
 	uart_puts_all("[mk] fastboot flash write complete\r\n");
 	uart_puts_all("[mk] fastboot flash flush begin\r\n");
-	if (mk_stage0_storage_flush() == 0) {
-		uart_puts_all("[mk] fastboot flash flush failed\r\n");
-		fastboot_fail_msg(base, "flush failed");
-		return;
+	{
+		uint64_t tf = mk_rd_cntpct();
+		if (mk_stage0_storage_flush() == 0) {
+			uart_puts_all("[mk] fastboot flash flush failed\r\n");
+			fastboot_fail_msg(base, "flush failed");
+			return;
+		}
+		mk_print_elapsed_ms(tf, "flush");
 	}
 	uart_puts_all("[mk] fastboot flash flush complete\r\n");
 

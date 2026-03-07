@@ -243,7 +243,7 @@ static uint8_t g_usb_string_desc_buf[2U + (MK_USB_STRING_ASCII_MAX * 2U)];
 static uint8_t g_fastboot_cmd_buf[MK_FASTBOOT_CMD_MAX + 1U];
 static uint8_t g_fastboot_resp_buf[MK_FASTBOOT_CMD_MAX];
 static const uint8_t g_fb_okay_version[] = "OKAY0.4";
-static const uint8_t g_fb_okay_product[] = "OKAYMimKermel21";
+static const uint8_t g_fb_okay_product[] = "OKAYMinKernel";
 static const uint8_t g_fb_okay_empty[] = "OKAY";
 static const uint8_t g_fb_okay_raw[] = "OKAYraw";
 static const uint8_t g_fb_okay_no[] = "OKAYno";

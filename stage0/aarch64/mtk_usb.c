@@ -114,6 +114,10 @@
 #define MT6357_LDO_VUSB33_OP_EN_ADDR 0x199eU
 #define MT6357_LDO_VUSB33_OP_CFG_ADDR 0x19a4U
 
+/* MT6357 VEMC (eMMC VCC, 3.0 V). LDO_VEMC_CON0 = 0x1988, bit 0 = RG_LDO_VEMC_EN. */
+#define MT6357_RG_LDO_VEMC_EN_ADDR 0x1988U
+#define MT6357_RG_LDO_VEMC_EN_BIT  0U
+
 #define U2PHY_COM_BASE 0x800U
 #define U3P_USBPHYACR0 0x000U
 #define U3P_USBPHYACR1 0x004U
@@ -239,7 +243,7 @@ static uint8_t g_usb_string_desc_buf[2U + (MK_USB_STRING_ASCII_MAX * 2U)];
 static uint8_t g_fastboot_cmd_buf[MK_FASTBOOT_CMD_MAX + 1U];
 static uint8_t g_fastboot_resp_buf[MK_FASTBOOT_CMD_MAX];
 static const uint8_t g_fb_okay_version[] = "OKAY0.4";
-static const uint8_t g_fb_okay_product[] = "OKAYMinKernel";
+static const uint8_t g_fb_okay_product[] = "OKAYMimKermel21";
 static const uint8_t g_fb_okay_empty[] = "OKAY";
 static const uint8_t g_fb_okay_raw[] = "OKAYraw";
 static const uint8_t g_fb_okay_no[] = "OKAYno";
@@ -250,6 +254,7 @@ static uint32_t g_fastboot_download_expected;
 static uint32_t g_fastboot_download_received;
 static uint32_t g_fastboot_download_staged_size;
 static uint8_t g_fastboot_download_active;
+static uint8_t g_fastboot_pending_action;
 
 #define MTK_GPIO_BASE 0x10005000ULL
 #define MTK_GPIO_DIR_BASE 0x0000U
@@ -820,6 +825,62 @@ static void usb_enable_vusb33(void)
 	}
 }
 
+/*
+ * Power-cycle the eMMC VCC (VEMC LDO) via MT6357 PMIC.
+ *
+ * Oppo LK enables Power-On Write Protection (CMD28 with US_PWR_WP_EN set) on
+ * the boot partition before jumping to MK.  Micron eMMC clears Power-On WP
+ * only on an actual VCC removal, not on CMD0.  Cycling VEMC is the equivalent
+ * of what the Linux mmc_power_cycle() → regulator_disable/enable path does.
+ *
+ * After this call the caller must issue a full eMMC re-init sequence (CMD1,
+ * CMD2, CMD3, CMD7, CMD6 bus-width, SELECT_PARTITION) — exactly what
+ * msdc0_go_idle_reinit() already does.
+ */
+static void emmc_vcc_cycle(void)
+{
+	uint16_t regv;
+
+	if (pwrap_read16(MT6357_RG_LDO_VEMC_EN_ADDR, &regv) != 0) {
+		uart_puts_all("[mk] msdc: vemc read failed, skip vcc cycle\r\n");
+		return;
+	}
+	uart_puts_all("[mk] msdc: vemc pre=0x");
+	uart_puthex64_all((uint64_t) regv);
+	uart_puts_all("\r\n");
+
+	/* Disable VEMC — eMMC VCC off. */
+	regv &= (uint16_t) ~(1U << MT6357_RG_LDO_VEMC_EN_BIT);
+	if (pwrap_write16(MT6357_RG_LDO_VEMC_EN_ADDR, regv) != 0) {
+		uart_puts_all("[mk] msdc: vemc disable failed\r\n");
+		return;
+	}
+	uart_puts_all("[mk] msdc: vemc off\r\n");
+
+	/* Hold VCC low for ~20 ms so the eMMC de-powers and clears all per-group
+	 * Power-On WP state.  Spin count is a conservative ~20 ms at ~1 GHz
+	 * (empirically: VUSB33 settle loops run at similar rates). */
+	for (volatile uint32_t i = 0U; i < 2000000U; i++) {
+		__asm__ volatile("");
+	}
+
+	/* Re-enable VEMC. */
+	regv |= (uint16_t) (1U << MT6357_RG_LDO_VEMC_EN_BIT);
+	if (pwrap_write16(MT6357_RG_LDO_VEMC_EN_ADDR, regv) != 0) {
+		uart_puts_all("[mk] msdc: vemc enable failed\r\n");
+		return;
+	}
+	uart_puts_all("[mk] msdc: vemc on\r\n");
+
+	/* Wait ~10 ms for VEMC to stabilize and the eMMC to complete its
+	 * internal power-on reset before the caller issues CMD1. */
+	for (volatile uint32_t i = 0U; i < 1000000U; i++) {
+		__asm__ volatile("");
+	}
+
+	uart_puts_all("[mk] msdc: vcc cycle done\r\n");
+}
+
 static void usb_phy_init(void)
 {
 	volatile uint8_t *sif = (volatile uint8_t *) (uintptr_t) MTK_USB_SIF_BASE;
@@ -997,6 +1058,19 @@ uint8_t mk_stage0_mtk_usb_fastboot_downloading(void)
 	return g_fastboot_download_active;
 }
 
+uint8_t mk_stage0_mtk_usb_fastboot_take_action(void)
+{
+	uint8_t action = g_fastboot_pending_action;
+
+	g_fastboot_pending_action = MK_FASTBOOT_ACTION_NONE;
+	return action;
+}
+
+__attribute__((weak)) void mk_stage0_fastboot_action_immediate(uint8_t action)
+{
+	(void) action;
+}
+
 static void usb_clock_init(void)
 {
 	volatile uint8_t *top = (volatile uint8_t *) (uintptr_t) MTK_TOPCKGEN_BASE;
@@ -1106,6 +1180,27 @@ static uint8_t str_eq_lit(const char *s, const char *lit)
 		i++;
 	}
 	return (lit[i] == '\0' && s[i] == '\0') ? 1U : 0U;
+}
+
+static uint8_t str_contains_lit(const char *s, const char *needle)
+{
+	uint32_t i = 0U;
+	uint32_t j;
+
+	if (s == 0 || needle == 0 || needle[0] == '\0') {
+		return 0U;
+	}
+	while (s[i] != '\0') {
+		j = 0U;
+		while (needle[j] != '\0' && s[i + j] != '\0' && s[i + j] == needle[j]) {
+			j++;
+		}
+		if (needle[j] == '\0') {
+			return 1U;
+		}
+		i++;
+	}
+	return 0U;
 }
 
 static uint8_t ascii_len_bounded_char(const char *s, uint8_t max_len)
@@ -1725,6 +1820,25 @@ static void fastboot_fail_msg(volatile uint8_t *base, const char *msg)
 	fastboot_send_response(base, "FAIL", msg);
 }
 
+static void fastboot_maybe_apply_action_now(volatile uint8_t *base, uint8_t action)
+{
+	uint32_t wait = 300000U;
+
+	if (action == MK_FASTBOOT_ACTION_NONE) {
+		return;
+	}
+
+	/*
+	 * Give EP1 IN some time to drain so host receives the OKAY before reset.
+	 * If it does not drain in time, still continue with reboot.
+	 */
+	ep_select(base, 1U);
+	while (((mmio_read16(base, MUSB_TXCSR) & MUSB_TXCSR_TXPKTRDY) != 0U) && (wait-- != 0U)) {
+		__asm__ volatile("");
+	}
+	mk_stage0_fastboot_action_immediate(action);
+}
+
 static void fastboot_handle_fetch_command(volatile uint8_t *base, const char *arg)
 {
 	char label[MK_FASTBOOT_CMD_MAX + 1U];
@@ -1903,7 +2017,7 @@ static void fastboot_handle_flash_command(volatile uint8_t *base, const char *la
 	uint64_t part_count = 0U;
 	uint64_t part_bytes = 0U;
 	uint32_t remaining;
-	uint32_t full_sectors;
+	uint32_t sector_index = 0U;
 	uint64_t lba;
 	const uint8_t *src;
 
@@ -1935,24 +2049,43 @@ static void fastboot_handle_flash_command(volatile uint8_t *base, const char *la
 
 	uart_puts_all("[mk] fastboot flash part=");
 	uart_puts_all(label);
+	uart_puts_all(" lba=0x");
+	uart_puthex64_all(part_lba);
+	uart_puts_all(" count=0x");
+	uart_puthex64_all(part_count);
 	uart_puts_all(" bytes=0x");
 	uart_puthex64_all(g_fastboot_download_staged_size);
 	uart_puts_all("\r\n");
 
+	/* Power-cycle eMMC VCC to clear Micron Power-On Write Protection, then
+	 * re-initialize the eMMC.  msdc0_go_idle_reinit() (called inside
+	 * mk_stage0_storage_clr_write_prot_range) handles the post-VCC CMD1
+	 * polling and card bring-up. */
+	emmc_vcc_cycle();
+	mk_stage0_storage_clr_write_prot_range(part_lba,
+	    (uint64_t) g_fastboot_download_staged_size / 512U + 1U);
+
 	remaining = g_fastboot_download_staged_size;
-	full_sectors = remaining >> 9;
 	src = g_fastboot_download_buf;
 	lba = part_lba;
 
-	if (full_sectors != 0U) {
+	while (remaining >= 512U) {
+		if ((sector_index & 0x1fU) == 0U) {
+			uart_puts_all("[mk] fastboot flash sector=0x");
+			uart_puthex64_all((uint64_t) sector_index);
+			uart_puts_all(" lba=0x");
+			uart_puthex64_all(lba);
+			uart_puts_all("\r\n");
+		}
 		mk_stage0_storage_pet_wdt();
-		if (mk_stage0_storage_write_sectors(lba, src, full_sectors) == 0) {
+		if (mk_stage0_storage_write_sector(lba, src) == 0) {
 			fastboot_fail_msg(base, "write failed");
 			return;
 		}
-		src += ((uint64_t) full_sectors * 512U);
-		remaining -= (full_sectors << 9);
-		lba += full_sectors;
+		src += 512U;
+		remaining -= 512U;
+		lba++;
+		sector_index++;
 	}
 
 	if (remaining != 0U) {
@@ -1969,6 +2102,14 @@ static void fastboot_handle_flash_command(volatile uint8_t *base, const char *la
 			return;
 		}
 	}
+	uart_puts_all("[mk] fastboot flash write complete\r\n");
+	uart_puts_all("[mk] fastboot flash flush begin\r\n");
+	if (mk_stage0_storage_flush() == 0) {
+		uart_puts_all("[mk] fastboot flash flush failed\r\n");
+		fastboot_fail_msg(base, "flush failed");
+		return;
+	}
+	uart_puts_all("[mk] fastboot flash flush complete\r\n");
 
 	g_fastboot_download_staged_size = 0U;
 	fastboot_send_response(base, "OKAY", "");
@@ -2081,16 +2222,69 @@ static void fastboot_handle_command(volatile uint8_t *base, const char *cmd)
 		fastboot_send_response(base, "FAIL", "erase unsupported");
 		return;
 	}
+	if (str_starts_with_lit(cmd, "reboot:") != 0U) {
+		const char *target = cmd + 7;
+
+		fastboot_send_response(base, "OKAY", "");
+		if (str_eq_lit(target, "recovery") != 0U) {
+			g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT_RECOVERY;
+		} else if (str_eq_lit(target, "bootloader") != 0U) {
+			g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT_BOOTLOADER;
+		} else {
+			g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT;
+		}
+		fastboot_maybe_apply_action_now(base, g_fastboot_pending_action);
+		return;
+	}
+	if (str_starts_with_lit(cmd, "reboot ") != 0U) {
+		const char *target = cmd + 7;
+
+		fastboot_send_response(base, "OKAY", "");
+		if (str_eq_lit(target, "recovery") != 0U) {
+			g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT_RECOVERY;
+		} else if (str_eq_lit(target, "bootloader") != 0U) {
+			g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT_BOOTLOADER;
+		} else {
+			g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT;
+		}
+		fastboot_maybe_apply_action_now(base, g_fastboot_pending_action);
+		return;
+	}
+	if (str_eq_lit(cmd, "reboot-recovery") != 0U) {
+		fastboot_send_response(base, "OKAY", "");
+		g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT_RECOVERY;
+		fastboot_maybe_apply_action_now(base, g_fastboot_pending_action);
+		return;
+	}
 	if (str_eq_lit(cmd, "reboot") != 0U) {
 		fastboot_send_response(base, "OKAY", "");
+		g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT;
+		fastboot_maybe_apply_action_now(base, g_fastboot_pending_action);
 		return;
 	}
 	if (str_eq_lit(cmd, "reboot-bootloader") != 0U) {
 		fastboot_send_response(base, "OKAY", "");
+		g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT_BOOTLOADER;
+		fastboot_maybe_apply_action_now(base, g_fastboot_pending_action);
 		return;
 	}
 	if (str_eq_lit(cmd, "continue") != 0U) {
 		fastboot_send_response(base, "OKAY", "");
+		g_fastboot_pending_action = MK_FASTBOOT_ACTION_CONTINUE;
+		fastboot_maybe_apply_action_now(base, g_fastboot_pending_action);
+		return;
+	}
+	if (str_starts_with_lit(cmd, "reboot") != 0U) {
+		/* Be tolerant of host command variants: pick action by keyword. */
+		fastboot_send_response(base, "OKAY", "");
+		if (str_contains_lit(cmd, "recovery") != 0U) {
+			g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT_RECOVERY;
+		} else if (str_contains_lit(cmd, "bootloader") != 0U) {
+			g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT_BOOTLOADER;
+		} else {
+			g_fastboot_pending_action = MK_FASTBOOT_ACTION_REBOOT;
+		}
+		fastboot_maybe_apply_action_now(base, g_fastboot_pending_action);
 		return;
 	}
 
@@ -2153,6 +2347,7 @@ int mk_stage0_mtk_usb_fastboot_init(void)
 	g_fastboot_download_received = 0U;
 	g_fastboot_download_staged_size = 0U;
 	g_fastboot_download_active = 0U;
+	g_fastboot_pending_action = MK_FASTBOOT_ACTION_NONE;
 
 	/* Preboot CC/USB policy cannot be trusted in stage0; configure it here. */
 	usb_try_force_typec_sink_sgm7220();
@@ -2271,6 +2466,7 @@ void mk_stage0_mtk_usb_fastboot_poll(void)
 		g_fastboot_download_received = 0U;
 		g_fastboot_download_staged_size = 0U;
 		g_fastboot_download_active = 0U;
+		g_fastboot_pending_action = MK_FASTBOOT_ACTION_NONE;
 
 		/* Re-arm device-mode interrupt/mode state after bus reset. */
 		mmio_write16(base, MUSB_INTRRXE, 0x0000U);
@@ -2365,7 +2561,7 @@ void mk_stage0_mtk_usb_fastboot_poll(void)
 
 		ep_select(base, 1U);
 		rxcsr = mmio_read16(base, MUSB_RXCSR);
-		while (((rxcsr & MUSB_RXCSR_RXPKTRDY) != 0U) && (ep1_loops < 8U)) {
+		while (((rxcsr & MUSB_RXCSR_RXPKTRDY) != 0U) && (ep1_loops < 64U)) {
 			rxcount = (uint16_t) (mmio_read16(base, MUSB_RXCOUNT) & 0x1fffU);
 			if (g_fastboot_download_active != 0U) {
 				uint32_t remaining = g_fastboot_download_expected - g_fastboot_download_received;

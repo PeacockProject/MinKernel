@@ -85,10 +85,25 @@ typedef struct {
 #define SDC_CMD 0x34U
 #define SDC_ARG 0x38U
 #define SDC_STS 0x3cU
+#define SDC_RESP0 0x40U
 #define SDC_BLK_NUM 0x50U
+#define MSDC_DMA_SA_HIGH 0x8cU
+#define MSDC_DMA_SA 0x90U
+#define MSDC_DMA_CTRL 0x98U
+#define MSDC_DMA_CFG 0x9cU
+#define MSDC_DMA_LEN 0xa8U
+#define EMMC51_CFG0 0x204U
 
 #define MSDC_CFG_RST (1U << 2)
 #define MSDC_CFG_PIO (1U << 3)
+#define MSDC_CFG_CKSTB (1U << 7)
+#define MSDC_CFG_CKDIV_MASK (0xffU << 8)
+/* bits [17:16] = CKMOD, bit [18] = HS400_CK_MODE, bit 21 and 25 = HS400 ext bits */
+#define MSDC_CFG_CKMOD_MASK (0x7U << 16)
+/* CKDIV=7, CKMOD=0: SDR divider mode, source_clock/16 (~12 MHz from 200 MHz) */
+#define MSDC_CFG_CKDIV_SLOW (0x07U << 8)
+/* Mask to preserve only bits [7:0] (MODE, RST, PIO, CKSTB) when resetting clock */
+#define MSDC_CFG_LOWER_MASK 0x000000FFU
 #define MSDC_FIFOCS_RXCNT_MASK 0xffU
 #define MSDC_FIFOCS_TXCNT_MASK (0xffU << 16)
 #define MSDC_FIFOCS_CLR (1U << 31)
@@ -104,6 +119,15 @@ typedef struct {
 #define SDC_STS_CMDBUSY (1U << 1)
 #define SDC_CFG_BUSWIDTH_MASK (0x3U << 16)
 #define SDC_CFG_BUSWIDTH_8BIT (0x2U << 16)
+#define MSDC_EMMC51_CFG_CMDQEN (0x1U << 0)
+#define MSDC_DMA_SURR_ADDR_HIGH4BIT (0xfU << 0)
+#define MSDC_DMA_CTRL_START (0x1U << 0)
+#define MSDC_DMA_CTRL_STOP (0x1U << 1)
+#define MSDC_DMA_CTRL_MODE (0x1U << 8)
+#define MSDC_DMA_CTRL_LASTBUF (0x1U << 10)
+#define MSDC_DMA_CTRL_BRUSTSZ (0x7U << 12)
+#define MSDC_DMA_CFG_STS (0x1U << 0)
+#define MSDC_BRUST_64B 0x6U
 
 #define MMC_CMD17_READ_SINGLE_BLOCK 17U
 #define MMC_CMD24_WRITE_BLOCK 24U
@@ -111,6 +135,23 @@ typedef struct {
 #define MMC_CMD12_STOP_TRANSMISSION 12U
 #define MMC_CMD6_SWITCH 6U
 #define MMC_CMD8_SEND_EXT_CSD 8U
+#define MMC_CMD13_SEND_STATUS 13U
+#define MMC_CMD29_CLR_WRITE_PROT 29U
+
+#define EXT_CSD_CMDQ_MODE_EN 15U
+#define EXT_CSD_FLUSH_CACHE 32U
+#define EXT_CSD_CACHE_CTRL 33U
+#define EXT_CSD_USER_WP 171U
+#define EXT_CSD_ERASE_GROUP_DEF 175U
+#define EXT_CSD_PARTITION_CONFIG 179U
+#define EXT_CSD_HC_WP_GRP_SIZE 221U
+#define EXT_CSD_HC_ERASE_GRP_SIZE 224U
+#define EXT_CSD_WP_GRP_SIZE 35U
+#define EXT_CSD_BUS_WIDTH 183U
+#define EXT_CSD_GENERIC_CMD6_TIME 248U
+#define EXT_CSD_CACHE_SIZE 249U
+
+#define DEFAULT_CMD6_TIMEOUT_MS 500U
 
 /* MediaTek OVL0 overlay plane carrying inherited warning text. */
 #define MTK_DISP_OVL0_BASE 0x1400b000ULL
@@ -144,6 +185,7 @@ typedef struct {
 #define MTK_OPPO_A16_WARNBUF_PITCH 1440U
 #define MMC_RSP_R1 1U
 #define MMC_RSP_R1B 7U
+#define R1_WP_VIOLATION (1U << 26)
 #define MMC_RAWCMD_NODATA(opcode, resp) (((opcode) & 0x3fU) | (((resp) & 0x7U) << 7))
 #define MMC_RAWCMD_READ(opcode, resp, blklen) \
 	(((opcode) & 0x3fU) | (((resp) & 0x7U) << 7) | (((blklen) & 0xfffU) << 16) | (1U << 11))
@@ -200,6 +242,7 @@ static uint64_t g_peacock_boot_lba;
 static uint64_t g_peacock_boot_count;
 static uint64_t g_peacock_root_lba;
 static uint64_t g_peacock_root_count;
+static uint8_t g_msdc_dma_sector_buf[512] __attribute__((aligned(64)));
 static int g_peacock_boot_found;
 static int g_peacock_root_found;
 static uint8_t g_msdc_multi_write_disable;
@@ -242,6 +285,7 @@ void uart_puts_all(const char *s);
 void uart_puthex64_all(uint64_t v);
 static void arm_recovery_wdt(void);
 static void trigger_recovery_wdt_reset(void);
+static void arm_normal_wdt(void);
 static uint32_t align_up_u32(uint32_t value, uint32_t align);
 static void clean_dcache_range(uintptr_t start, uint64_t len);
 
@@ -2125,6 +2169,7 @@ static void msdc0_reset_host(void)
 
 	mmio_write32(base + MSDC_CFG, mmio_read32(base + MSDC_CFG) | MSDC_CFG_RST);
 	(void) wait_for_mask_clear(base + MSDC_CFG, MSDC_CFG_RST, 200000U);
+	mmio_write32(base + EMMC51_CFG0, mmio_read32(base + EMMC51_CFG0) & ~MSDC_EMMC51_CFG_CMDQEN);
 	mmio_write32(base + MSDC_INT, 0xffffffffU);
 	mmio_write32(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR);
 	(void) wait_for_mask_clear(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR, 200000U);
@@ -2148,6 +2193,7 @@ static int msdc0_send_cmd_only(uint32_t opcode, uint32_t arg)
 		msdc0_reset_host();
 		return 0;
 	}
+	mmio_write32(base + EMMC51_CFG0, mmio_read32(base + EMMC51_CFG0) & ~MSDC_EMMC51_CFG_CMDQEN);
 
 	mmio_write32(base + MSDC_CFG, mmio_read32(base + MSDC_CFG) | MSDC_CFG_PIO);
 	mmio_write32(base + SDC_CFG,
@@ -2181,15 +2227,17 @@ static int msdc0_send_cmd_only(uint32_t opcode, uint32_t arg)
 	return 1;
 }
 
-static int msdc0_read_extcsd(uint8_t *out512)
+/*
+ * Like msdc0_send_cmd_only but with an explicit response type.
+ * For resp_type == 0 (R0/no response): CMD0 sends no response from the card;
+ * the MSDC fires CMDTMO as expected.  We treat that as success.
+ * out_resp0 may be NULL if the response value is not needed.
+ */
+static int msdc0_send_cmd_raw(uint32_t opcode, uint32_t arg, uint32_t resp_type,
+			      uint32_t *out_resp0)
 {
 	uint64_t base = MTK_MSDC0_BASE;
 	uint32_t rawcmd;
-	uint32_t i;
-
-	if (out512 == 0) {
-		return 0;
-	}
 
 	if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
 		msdc0_reset_host();
@@ -2204,6 +2252,207 @@ static int msdc0_read_extcsd(uint8_t *out512)
 		msdc0_reset_host();
 		return 0;
 	}
+	mmio_write32(base + EMMC51_CFG0, mmio_read32(base + EMMC51_CFG0) & ~MSDC_EMMC51_CFG_CMDQEN);
+	mmio_write32(base + MSDC_CFG, mmio_read32(base + MSDC_CFG) | MSDC_CFG_PIO);
+	mmio_write32(base + SDC_CFG,
+		     (mmio_read32(base + SDC_CFG) & ~SDC_CFG_BUSWIDTH_MASK) | SDC_CFG_BUSWIDTH_8BIT);
+	mmio_write32(base + SDC_BLK_NUM, 0U);
+	mmio_write32(base + SDC_ARG, arg);
+
+	rawcmd = MMC_RAWCMD_NODATA(opcode, resp_type);
+	mmio_write32(base + SDC_CMD, rawcmd);
+
+	if (!wait_for_mask_set(base + MSDC_INT, MSDC_INT_CMD_MASK, 400000U)) {
+		uart_puts_all("[mk] msdc: cmd-raw timeout op=0x");
+		uart_puthex64_all((uint64_t) opcode);
+		uart_puts_all("\r\n");
+		msdc0_reset_host();
+		return 0;
+	}
+
+	/* For R0: CMDTMO is expected (no response from card). */
+	if (resp_type != 0U && (mmio_read32(base + MSDC_INT) & MSDC_INT_CMDTMO) != 0U) {
+		uart_puts_all("[mk] msdc: cmd-raw tmo op=0x");
+		uart_puthex64_all((uint64_t) opcode);
+		uart_puts_all("\r\n");
+		mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+		msdc0_reset_host();
+		return 0;
+	}
+
+	if (out_resp0 != 0) {
+		*out_resp0 = mmio_read32(base + SDC_RESP0);
+	}
+	mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+	return 1;
+}
+
+static int msdc0_wait_card_ready_timeout(uint32_t max_polls)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+	uint32_t rawcmd;
+	uint32_t i;
+	uint32_t last_r1 = 0U;
+	uint32_t saw_wp = 0U;
+
+	if (max_polls == 0U) {
+		max_polls = 2000U;
+	}
+
+	for (i = 0U; i < max_polls; i++) {
+		if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+			msdc0_reset_host();
+			return 0;
+		}
+
+		mmio_write32(base + MSDC_INT, 0xffffffffU);
+		mmio_write32(base + SDC_BLK_NUM, 0U);
+		mmio_write32(base + SDC_ARG, (uint32_t) (1U << 16));
+
+		rawcmd = MMC_RAWCMD_NODATA(MMC_CMD13_SEND_STATUS, MMC_RSP_R1);
+		mmio_write32(base + SDC_CMD, rawcmd);
+
+		if (!wait_for_mask_set(base + MSDC_INT, MSDC_INT_CMD_MASK, 400000U)) {
+			uart_puts_all("[mk] msdc: status cmd timeout int=0x");
+			uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+			uart_puts_all("\r\n");
+			msdc0_reset_host();
+			return 0;
+		}
+		if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_CMDTMO | MSDC_INT_RSPCRCERR)) != 0U) {
+			uart_puts_all("[mk] msdc: status cmd error int=0x");
+			uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+			uart_puts_all("\r\n");
+			mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+			msdc0_reset_host();
+			return 0;
+		}
+		mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+
+		{
+			uint32_t r1 = mmio_read32(base + SDC_RESP0);
+			uint32_t ready = (r1 >> 8) & 1U;
+			uint32_t state = (r1 >> 9) & 0xfU;
+			uint32_t errors = r1 & 0xf9ffe008U;
+
+			last_r1 = r1;
+			if ((r1 & R1_WP_VIOLATION) != 0U) {
+				saw_wp = 1U;
+			}
+
+			if (errors != 0U) {
+				uart_puts_all("[mk] msdc: status error r1=0x");
+				uart_puthex64_all((uint64_t) r1);
+				uart_puts_all("\r\n");
+				return 0;
+			}
+			if (ready != 0U && state == 4U) {
+				if (saw_wp != 0U) {
+					uart_puts_all("[mk] msdc: status ok-with-wp r1=0x");
+					uart_puthex64_all((uint64_t) last_r1);
+					uart_puts_all("\r\n");
+				}
+				return 1;
+			}
+		}
+
+		pet_wdt();
+	}
+
+	if (saw_wp != 0U) {
+		uart_puts_all("[mk] msdc: status wp-violation final r1=0x");
+		uart_puthex64_all((uint64_t) last_r1);
+		uart_puts_all("\r\n");
+	}
+	uart_puts_all("[mk] msdc: status ready timeout\r\n");
+	return 0;
+}
+
+static int msdc0_wait_card_ready(void)
+{
+	return msdc0_wait_card_ready_timeout(2000U);
+}
+
+static uint32_t msdc0_extcsd_cmd6_timeout_ms(const uint8_t *extcsd)
+{
+	uint32_t timeout_ms = (uint32_t) extcsd[EXT_CSD_GENERIC_CMD6_TIME] * 10U;
+
+	if (timeout_ms == 0U) {
+		timeout_ms = DEFAULT_CMD6_TIMEOUT_MS;
+	}
+
+	return timeout_ms;
+}
+
+static int msdc0_switch_extcsd_byte(uint8_t index, uint8_t value, uint32_t max_polls)
+{
+	uint32_t arg = (3U << 24) | ((uint32_t) index << 16) | ((uint32_t) value << 8);
+
+	uart_puts_all("[mk] msdc: cmd6 switch idx=0x");
+	uart_puthex64_all((uint64_t) index);
+	uart_puts_all(" val=0x");
+	uart_puthex64_all((uint64_t) value);
+	uart_puts_all(" polls=0x");
+	uart_puthex64_all((uint64_t) max_polls);
+	uart_puts_all("\r\n");
+
+	if (!msdc0_send_cmd_only(MMC_CMD6_SWITCH, arg)) {
+		uart_puts_all("[mk] msdc: cmd6 switch failed idx=0x");
+		uart_puthex64_all((uint64_t) index);
+		uart_puts_all(" val=0x");
+		uart_puthex64_all((uint64_t) value);
+		uart_puts_all("\r\n");
+		return 0;
+	}
+	uart_puts_all("[mk] msdc: cmd6 sent\r\n");
+
+	if (!wait_for_mask_clear(MTK_MSDC0_BASE + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 400000U)) {
+		uart_puts_all("[mk] msdc: cmd6 busy clear failed idx=0x");
+		uart_puthex64_all((uint64_t) index);
+		uart_puts_all("\r\n");
+		msdc0_reset_host();
+		return 0;
+	}
+	uart_puts_all("[mk] msdc: cmd6 busy clear ok\r\n");
+
+	if (!msdc0_wait_card_ready_timeout(max_polls)) {
+		uart_puts_all("[mk] msdc: cmd6 ready timeout idx=0x");
+		uart_puthex64_all((uint64_t) index);
+		uart_puts_all("\r\n");
+		return 0;
+	}
+	uart_puts_all("[mk] msdc: cmd6 ready ok\r\n");
+
+	return 1;
+}
+
+static int msdc0_read_extcsd(uint8_t *out512)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+	uint32_t rawcmd;
+	uint32_t i;
+
+	if (out512 == 0) {
+		return 0;
+	}
+
+	uart_puts_all("[mk] msdc: extcsd read begin\r\n");
+
+	if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+		uart_puts_all("[mk] msdc: extcsd prebusy, resetting host\r\n");
+		msdc0_reset_host();
+		if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+			return 0;
+		}
+	}
+
+	mmio_write32(base + MSDC_INT, 0xffffffffU);
+	mmio_write32(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR);
+	if (!wait_for_mask_clear(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR, 200000U)) {
+		msdc0_reset_host();
+		return 0;
+	}
+	mmio_write32(base + EMMC51_CFG0, mmio_read32(base + EMMC51_CFG0) & ~MSDC_EMMC51_CFG_CMDQEN);
 
 	mmio_write32(base + MSDC_CFG, mmio_read32(base + MSDC_CFG) | MSDC_CFG_PIO);
 	mmio_write32(base + SDC_CFG,
@@ -2230,6 +2479,7 @@ static int msdc0_read_extcsd(uint8_t *out512)
 		return 0;
 	}
 	mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+	uart_puts_all("[mk] msdc: extcsd cmd complete\r\n");
 
 	for (i = 0; i < 128U; i++) {
 		uint32_t words;
@@ -2286,6 +2536,7 @@ static int msdc0_read_extcsd(uint8_t *out512)
 		return 0;
 	}
 	mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
+	uart_puts_all("[mk] msdc: extcsd read complete\r\n");
 	return 1;
 }
 
@@ -2293,14 +2544,47 @@ static int msdc0_select_user_area(void)
 {
 	uint8_t extcsd[512];
 	uint8_t partcfg;
-	uint32_t arg;
+	uint32_t cmd6_polls;
 
 	if (!msdc0_read_extcsd(extcsd)) {
 		uart_puts_all("[mk] msdc: extcsd read failed\r\n");
 		return 0;
 	}
 
-	partcfg = extcsd[179U];
+	cmd6_polls = msdc0_extcsd_cmd6_timeout_ms(extcsd) * 4U;
+	if (cmd6_polls < 2000U) {
+		cmd6_polls = 2000U;
+	}
+
+	uart_puts_all("[mk] msdc: cmdq=0x");
+	uart_puthex64_all((uint64_t) extcsd[EXT_CSD_CMDQ_MODE_EN]);
+	uart_puts_all("\r\n");
+	if ((extcsd[EXT_CSD_CMDQ_MODE_EN] & 0x1U) != 0U) {
+		uart_puts_all("[mk] msdc: disabling cmdq\r\n");
+		if (!msdc0_switch_extcsd_byte(EXT_CSD_CMDQ_MODE_EN, 0U, cmd6_polls)) {
+			return 0;
+		}
+	}
+
+	/* EXT_CSD[171] USER_WP: bit 0 = US_TEMP_WP_EN (entire user area temporarily WP'd),
+	 * bit 2 = US_PWR_WP_EN (power-on WP mode for CMD28 groups).
+	 * Oppo LK sets one of these before jumping to MK; CMD0 alone does not clear
+	 * them on this Micron eMMC (Micron deviates from JEDEC on Power-On WP).
+	 * Writing 0x00 is safe: OTP/DIS bits (6, 7) ignore writes of 0. */
+	{
+		uint8_t user_wp = extcsd[EXT_CSD_USER_WP];
+		uart_puts_all("[mk] msdc: user_wp=0x");
+		uart_puthex64_all((uint64_t) user_wp);
+		uart_puts_all("\r\n");
+		if ((user_wp & 0x05U) != 0U) {
+			uart_puts_all("[mk] msdc: clearing user_wp\r\n");
+			if (!msdc0_switch_extcsd_byte(EXT_CSD_USER_WP, 0x00U, cmd6_polls)) {
+				uart_puts_all("[mk] msdc: user_wp clear failed (non-fatal)\r\n");
+			}
+		}
+	}
+
+	partcfg = extcsd[EXT_CSD_PARTITION_CONFIG];
 	uart_puts_all("[mk] msdc: partcfg=0x");
 	uart_puthex64_all((uint64_t) partcfg);
 	uart_puts_all("\r\n");
@@ -2309,20 +2593,175 @@ static int msdc0_select_user_area(void)
 	}
 
 	partcfg &= (uint8_t) ~0x7U;
-	arg = (3U << 24) | (179U << 16) | ((uint32_t) partcfg << 8);
+	return msdc0_switch_extcsd_byte(EXT_CSD_PARTITION_CONFIG, partcfg, cmd6_polls);
+}
 
-	if (!msdc0_send_cmd_only(MMC_CMD6_SWITCH, arg)) {
-		uart_puts_all("[mk] msdc: cmd6 switch failed\r\n");
+/*
+ * Issue CMD0 (GO_IDLE_STATE) to clear all write protection — both Temporary
+ * and Power-On WP — then re-initialize the eMMC back to Transfer state.
+ *
+ * Oppo LK applies Power-On WP via CMD28 (with USER_WP[US_PWR_WP_EN] set)
+ * on the boot partition before jumping to MK.  CMD29 cannot clear Power-On
+ * WP (it returns WP_VIOLATION).  Only CMD0 clears it.  Linux does this
+ * automatically via mmc_power_cycle() → CMD0 in every MMC init.
+ *
+ * After CMD0 the card is in Idle state; the full identification sequence
+ * CMD1 → CMD2 → CMD3 → CMD7 brings it back to Transfer state.
+ */
+static int msdc0_go_idle_reinit(void)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+	uint32_t ocr;
+	uint32_t cfg;
+	uint32_t i;
+
+	/*
+	 * Slow the MSDC clock before CMD0.  After CMD0 the card is in default
+	 * speed mode (max 26 MHz SDR).  LK configured HS200 (~200 MHz), which
+	 * causes MSDC_INT_DATCRCERR on any subsequent data transfer.
+	 * CKMOD=0 (SDR divider), CKDIV=7 → source_clk/16 ≈ 12 MHz at 200 MHz.
+	 * This speed is safe for both default speed mode and the HS data
+	 * transfers needed for EXT_CSD reads and sector writes that follow.
+	 * LK reinitializes to HS200 on the next full reboot; MK does not need
+	 * to restore the original speed.
+	 */
+	cfg = mmio_read32(base + MSDC_CFG);
+	uart_puts_all("[mk] msdc: go_idle: msdc_cfg=0x");
+	uart_puthex64_all((uint64_t) cfg);
+	uart_puts_all("\r\n");
+	/* Clear ALL bits above [7:0] — this removes HS400 sampling-mode bits 25, 21, 18,
+	 * [17:16] as well as the normal CKDIV/CKMOD fields.  Clearing only CKMOD+CKDIV
+	 * left bits 21 and 25 set, which kept the HS400 data-path active even at 12 MHz
+	 * and caused DAT CRC errors after CMD0. */
+	cfg = (cfg & MSDC_CFG_LOWER_MASK) | MSDC_CFG_CKDIV_SLOW;
+	mmio_write32(base + MSDC_CFG, cfg);
+	for (i = 0U; i < 200000U; i++) {
+		if ((mmio_read32(base + MSDC_CFG) & MSDC_CFG_CKSTB) != 0U) {
+			break;
+		}
+	}
+	uart_puts_all("[mk] msdc: go_idle: clock slowed cfg=0x");
+	uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_CFG));
+	uart_puts_all("\r\n");
+
+	uart_puts_all("[mk] msdc: go_idle: CMD0 → clearing WP\r\n");
+
+	/* CMD0: no response (R0).  Card → Idle state.  All WP cleared. */
+	if (!msdc0_send_cmd_raw(0U, 0U, 0U, 0)) {
+		uart_puts_all("[mk] msdc: go_idle: CMD0 send failed\r\n");
 		return 0;
 	}
 
-	if (!wait_for_mask_clear(MTK_MSDC0_BASE + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 400000U)) {
-		uart_puts_all("[mk] msdc: cmd6 busy clear failed\r\n");
-		msdc0_reset_host();
+	/* Let the card settle after CMD0 (74+ clocks per JESD84). */
+	for (i = 0U; i < 10000U; i++) {
+		(void) mmio_read32(MTK_MSDC0_BASE + MSDC_CFG);
+	}
+
+	uart_puts_all("[mk] msdc: go_idle: CMD1 poll\r\n");
+
+	/*
+	 * CMD1 (SEND_OP_COND): poll until OCR bit 31 (not-busy) is set.
+	 * Arg = 0x40FF8080: sector addressing + all standard voltage ranges.
+	 * Response type = R3 (no CRC on R3, MSDC treats it like R1).
+	 */
+	ocr = 0U;
+	for (i = 0U; i < 1000U; i++) {
+		if (!msdc0_send_cmd_raw(1U, 0x40FF8080U, 3U, &ocr)) {
+			uart_puts_all("[mk] msdc: go_idle: CMD1 failed\r\n");
+			return 0;
+		}
+		if ((ocr & (1U << 31)) != 0U) {
+			break;
+		}
+		pet_wdt();
+	}
+	if ((ocr & (1U << 31)) == 0U) {
+		uart_puts_all("[mk] msdc: go_idle: CMD1 busy timeout\r\n");
+		return 0;
+	}
+	uart_puts_all("[mk] msdc: go_idle: ocr=0x");
+	uart_puthex64_all((uint64_t) ocr);
+	uart_puts_all("\r\n");
+
+	/* CMD2 (ALL_SEND_CID): R2 response, card → Identification state. */
+	if (!msdc0_send_cmd_raw(2U, 0U, 2U, 0)) {
+		uart_puts_all("[mk] msdc: go_idle: CMD2 failed\r\n");
 		return 0;
 	}
 
+	/* CMD3 (SET_RELATIVE_ADDR): assign RCA=1, card → Standby state. */
+	if (!msdc0_send_cmd_raw(3U, 0x00010000U, 1U, 0)) {
+		uart_puts_all("[mk] msdc: go_idle: CMD3 failed\r\n");
+		return 0;
+	}
+
+	/* CMD7 (SELECT_CARD): select RCA=1, card → Transfer state. */
+	if (!msdc0_send_cmd_raw(7U, 0x00010000U, 7U, 0)) {
+		uart_puts_all("[mk] msdc: go_idle: CMD7 failed\r\n");
+		return 0;
+	}
+
+	uart_puts_all("[mk] msdc: go_idle: card in Transfer\r\n");
+
+	/*
+	 * Restore 8-bit bus width on the card side.
+	 * CMD0 resets the card to 1-bit; the MSDC host is hardcoded 8-bit.
+	 * EXT_CSD[183] BUS_WIDTH: value 2 = 8-bit.
+	 */
+	if (!msdc0_switch_extcsd_byte(EXT_CSD_BUS_WIDTH, 2U, 2000U)) {
+		uart_puts_all("[mk] msdc: go_idle: bus-width restore failed\r\n");
+		return 0;
+	}
+
+	/* Restore CMDQ=off and PARTITION_CONFIG=user area. */
+	if (!msdc0_select_user_area()) {
+		uart_puts_all("[mk] msdc: go_idle: select user area failed\r\n");
+		return 0;
+	}
+
+	uart_puts_all("[mk] msdc: go_idle: reinit complete\r\n");
 	return 1;
+}
+
+static int msdc0_flush_cache(void)
+{
+	uint8_t extcsd[512];
+	uint32_t cmd6_polls;
+
+	uart_puts_all("[mk] msdc: flush cache begin\r\n");
+	msdc0_reset_host();
+	uart_puts_all("[mk] msdc: flush cache host reset\r\n");
+
+	if (!msdc0_read_extcsd(extcsd)) {
+		uart_puts_all("[mk] msdc: flush extcsd read failed\r\n");
+		return 0;
+	}
+	uart_puts_all("[mk] msdc: flush extcsd read ok\r\n");
+
+	cmd6_polls = 2000U;
+	uart_puts_all("[mk] msdc: flush cache switch begin\r\n");
+
+	if (!msdc0_switch_extcsd_byte(EXT_CSD_FLUSH_CACHE, 1U, cmd6_polls)) {
+		uart_puts_all("[mk] msdc: flush cache switch failed\r\n");
+		return 0;
+	}
+
+	uart_puts_all("[mk] msdc: flush cache done\r\n");
+	return 1;
+}
+
+/*
+ * Clear all write protection on the eMMC by issuing CMD0 (GO_IDLE_STATE)
+ * and re-initializing the card.  CMD0 clears both Temporary and Power-On WP.
+ *
+ * The start_lba / sector_count parameters are kept for API compatibility
+ * but are not used — CMD0 clears WP globally.
+ */
+static void msdc0_clr_write_prot_range(uint64_t start_lba, uint64_t sector_count)
+{
+	(void) start_lba;
+	(void) sector_count;
+	(void) msdc0_go_idle_reinit();
 }
 
 static uint32_t le32_read(const uint8_t *p)
@@ -2477,6 +2916,195 @@ static int msdc0_read_sector(uint64_t lba, uint8_t *out512)
 	return 1;
 }
 
+static void msdc0_dma_off(void)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+
+	mmio_write32(base + MSDC_CFG, mmio_read32(base + MSDC_CFG) | MSDC_CFG_PIO);
+}
+
+static void msdc0_dma_on(void)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+
+	mmio_write32(base + MSDC_CFG, mmio_read32(base + MSDC_CFG) & ~MSDC_CFG_PIO);
+}
+
+static void msdc0_dma_stop(void)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+	uint32_t i;
+
+	mmio_write32(base + MSDC_DMA_CTRL, mmio_read32(base + MSDC_DMA_CTRL) | MSDC_DMA_CTRL_STOP);
+	for (i = 0U; i < 500000U; i++) {
+		if ((mmio_read32(base + MSDC_DMA_CFG) & MSDC_DMA_CFG_STS) == 0U) {
+			return;
+		}
+		if ((i & 0x3fffU) == 0U) {
+			pet_wdt();
+		}
+	}
+	uart_puts_all("[mk] msdc: dma stop timeout cfg=0x");
+	uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_DMA_CFG));
+	uart_puts_all("\r\n");
+}
+
+static void msdc0_dma_setup_basic(const void *buf, uint32_t len)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+	uint64_t addr = (uint64_t) (uintptr_t) buf;
+	uint32_t ctrl;
+
+	mmio_write32(base + MSDC_DMA_SA_HIGH, (uint32_t) ((addr >> 32) & 0xfU));
+	mmio_write32(base + MSDC_DMA_SA, (uint32_t) addr);
+	mmio_write32(base + MSDC_DMA_LEN, len);
+
+	ctrl = mmio_read32(base + MSDC_DMA_CTRL);
+	ctrl &= ~(MSDC_DMA_CTRL_MODE | MSDC_DMA_CTRL_LASTBUF | MSDC_DMA_CTRL_BRUSTSZ);
+	ctrl |= MSDC_DMA_CTRL_LASTBUF | (MSDC_BRUST_64B << 12);
+	mmio_write32(base + MSDC_DMA_CTRL, ctrl);
+}
+
+static void msdc0_dma_start(void)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+
+	mmio_write32(base + MSDC_DMA_CTRL, mmio_read32(base + MSDC_DMA_CTRL) | MSDC_DMA_CTRL_START);
+}
+
+static int msdc0_write_sector_dma(uint64_t lba, const uint8_t *in512)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+	uint32_t rawcmd;
+	uint32_t r1;
+	uint32_t i;
+
+	if (in512 == 0 || (lba >> 32) != 0U) {
+		return 0;
+	}
+
+	for (i = 0U; i < 512U; i++) {
+		g_msdc_dma_sector_buf[i] = in512[i];
+	}
+	clean_dcache_range((uintptr_t) g_msdc_dma_sector_buf, 512U);
+	pet_wdt();
+
+	if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+		msdc0_reset_host();
+		if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
+			return 0;
+		}
+	}
+
+	mmio_write32(base + MSDC_INT, 0xffffffffU);
+	mmio_write32(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR);
+	if (!wait_for_mask_clear(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR, 200000U)) {
+		msdc0_reset_host();
+		return 0;
+	}
+	mmio_write32(base + EMMC51_CFG0, mmio_read32(base + EMMC51_CFG0) & ~MSDC_EMMC51_CFG_CMDQEN);
+	msdc0_dma_on();
+
+	mmio_write32(base + SDC_CFG,
+		     (mmio_read32(base + SDC_CFG) & ~SDC_CFG_BUSWIDTH_MASK) | SDC_CFG_BUSWIDTH_8BIT);
+	mmio_write32(base + SDC_BLK_NUM, 1U);
+	mmio_write32(base + SDC_ARG, (uint32_t) lba);
+
+	rawcmd = MMC_RAWCMD_WRITE(MMC_CMD24_WRITE_BLOCK, MMC_RSP_R1, 512U);
+	mmio_write32(base + SDC_CMD, rawcmd);
+
+	if (!wait_for_mask_set(base + MSDC_INT, MSDC_INT_CMD_MASK, 400000U)) {
+		uart_puts_all("[mk] msdc: dma write cmd timeout lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all(" int=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+		uart_puts_all("\r\n");
+		msdc0_dma_off();
+		msdc0_reset_host();
+		return 0;
+	}
+	if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_CMDTMO | MSDC_INT_RSPCRCERR)) != 0U) {
+		uart_puts_all("[mk] msdc: dma write cmd error lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all(" int=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+		uart_puts_all("\r\n");
+		mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+		msdc0_dma_off();
+		msdc0_reset_host();
+		return 0;
+	}
+	mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
+
+	r1 = mmio_read32(base + SDC_RESP0);
+	if ((r1 & R1_WP_VIOLATION) != 0U) {
+		uart_puts_all("[mk] msdc: dma write cmd wp-violation lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all(" r1=0x");
+		uart_puthex64_all((uint64_t) r1);
+		uart_puts_all("\r\n");
+	}
+	if ((r1 & 0xf9ffe008U) != 0U) {
+		uart_puts_all("[mk] msdc: dma write cmd status error lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all(" r1=0x");
+		uart_puthex64_all((uint64_t) r1);
+		uart_puts_all("\r\n");
+		msdc0_dma_off();
+		return 0;
+	}
+
+	msdc0_dma_setup_basic(g_msdc_dma_sector_buf, 512U);
+	msdc0_dma_start();
+
+	if (!wait_for_mask_set(base + MSDC_INT, MSDC_INT_DATA_MASK, 800000U)) {
+		uart_puts_all("[mk] msdc: dma write data timeout lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all(" int=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+		uart_puts_all(" cfg=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_DMA_CFG));
+		uart_puts_all("\r\n");
+		msdc0_dma_stop();
+		msdc0_dma_off();
+		msdc0_reset_host();
+		return 0;
+	}
+	if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_DATTMO | MSDC_INT_DATCRCERR)) != 0U) {
+		uart_puts_all("[mk] msdc: dma write data error lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all(" int=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_INT));
+		uart_puts_all("\r\n");
+		mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
+		msdc0_dma_stop();
+		msdc0_dma_off();
+		msdc0_reset_host();
+		return 0;
+	}
+	mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
+	msdc0_dma_stop();
+	msdc0_dma_off();
+
+	if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 800000U)) {
+		uart_puts_all("[mk] msdc: dma write postbusy timeout lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all(" sts=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + SDC_STS));
+		uart_puts_all("\r\n");
+		msdc0_reset_host();
+		return 0;
+	}
+	if (!msdc0_wait_card_ready()) {
+		uart_puts_all("[mk] msdc: dma write card-ready timeout lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all("\r\n");
+		return 0;
+	}
+
+	return 1;
+}
+
 static int msdc0_write_sector(uint64_t lba, const uint8_t *in512)
 {
 	uint64_t base = MTK_MSDC0_BASE;
@@ -2532,14 +3160,31 @@ static int msdc0_write_sector(uint64_t lba, const uint8_t *in512)
 	}
 	mmio_write32(base + MSDC_INT, MSDC_INT_CMD_MASK);
 
-	for (i = 0U; i < 128U; i++) {
-		uint32_t txcnt;
-		uint32_t v;
-		uint32_t spin = 0U;
+	{
+		uint32_t r1 = mmio_read32(base + SDC_RESP0);
 
-		do {
-			txcnt = (mmio_read32(base + MSDC_FIFOCS) & MSDC_FIFOCS_TXCNT_MASK) >> 16;
-			if (txcnt < 128U) {
+		if ((r1 & R1_WP_VIOLATION) != 0U) {
+			uart_puts_all("[mk] msdc: write cmd wp-violation lba=0x");
+			uart_puthex64_all(lba);
+			uart_puts_all(" r1=0x");
+			uart_puthex64_all((uint64_t) r1);
+			uart_puts_all("\r\n");
+		}
+		if ((r1 & 0xf9ffe008U) != 0U) {
+			uart_puts_all("[mk] msdc: write cmd status error lba=0x");
+			uart_puthex64_all(lba);
+			uart_puts_all(" r1=0x");
+			uart_puthex64_all((uint64_t) r1);
+			uart_puts_all("\r\n");
+			return 0;
+		}
+	}
+
+	{
+		uint32_t spin = 0U;
+		for (;;) {
+			uint32_t txcnt = (mmio_read32(base + MSDC_FIFOCS) & MSDC_FIFOCS_TXCNT_MASK) >> 16;
+			if (txcnt == 0U) {
 				break;
 			}
 			if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_DATTMO | MSDC_INT_DATCRCERR)) != 0U) {
@@ -2550,17 +3195,46 @@ static int msdc0_write_sector(uint64_t lba, const uint8_t *in512)
 			if ((spin++ & 0x3fffU) == 0U) {
 				pet_wdt();
 			}
-		} while (spin < 400000U);
-		if (txcnt >= 128U) {
-			msdc0_reset_host();
-			return 0;
+			if (spin >= 400000U) {
+				msdc0_reset_host();
+				return 0;
+			}
 		}
 
-		v = (uint32_t) in512[i * 4U + 0U] |
-		    ((uint32_t) in512[i * 4U + 1U] << 8) |
-		    ((uint32_t) in512[i * 4U + 2U] << 16) |
-		    ((uint32_t) in512[i * 4U + 3U] << 24);
-		mmio_write32(base + MSDC_TXDATA, v);
+		for (i = 0U; i < 128U; i++) {
+			uint32_t v = (uint32_t) in512[i * 4U + 0U] |
+				     ((uint32_t) in512[i * 4U + 1U] << 8) |
+				     ((uint32_t) in512[i * 4U + 2U] << 16) |
+				     ((uint32_t) in512[i * 4U + 3U] << 24);
+			mmio_write32(base + MSDC_TXDATA, v);
+		}
+	}
+
+	{
+		uint32_t spin = 0U;
+		for (;;) {
+			uint32_t txcnt = (mmio_read32(base + MSDC_FIFOCS) & MSDC_FIFOCS_TXCNT_MASK) >> 16;
+			if (txcnt == 0U) {
+				break;
+			}
+			if ((mmio_read32(base + MSDC_INT) & (MSDC_INT_DATTMO | MSDC_INT_DATCRCERR)) != 0U) {
+				mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
+				msdc0_reset_host();
+				return 0;
+			}
+			if ((spin++ & 0x3fffU) == 0U) {
+				pet_wdt();
+			}
+			if (spin >= 400000U) {
+				uart_puts_all("[mk] msdc: write fifo drain timeout lba=0x");
+				uart_puthex64_all(lba);
+				uart_puts_all(" fifocs=0x");
+				uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_FIFOCS));
+				uart_puts_all("\r\n");
+				msdc0_reset_host();
+				return 0;
+			}
+		}
 	}
 
 	if (!wait_for_mask_set(base + MSDC_INT, MSDC_INT_DATA_MASK, 800000U)) {
@@ -2583,6 +3257,23 @@ static int msdc0_write_sector(uint64_t lba, const uint8_t *in512)
 		return 0;
 	}
 	mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
+
+	if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 800000U)) {
+		uart_puts_all("[mk] msdc: write postbusy timeout lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all(" sts=0x");
+		uart_puthex64_all((uint64_t) mmio_read32(base + SDC_STS));
+		uart_puts_all("\r\n");
+		msdc0_reset_host();
+		return 0;
+	}
+	if (!msdc0_wait_card_ready()) {
+		uart_puts_all("[mk] msdc: write card-ready timeout lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all("\r\n");
+		return 0;
+	}
+
 	return 1;
 }
 
@@ -2765,6 +3456,12 @@ static int msdc0_write_sectors_multi(uint64_t lba, const uint8_t *in, uint32_t s
 	if (!msdc0_send_stop_transmission()) {
 		return 0;
 	}
+	if (!msdc0_wait_card_ready()) {
+		uart_puts_all("[mk] msdc: write-multi card-ready timeout lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all("\r\n");
+		return 0;
+	}
 
 	return 1;
 }
@@ -2916,12 +3613,12 @@ int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
 
 int mk_stage0_storage_write_sector(uint64_t lba, const uint8_t *in512)
 {
-	return msdc0_write_sector(lba, in512);
+	return msdc0_write_sector_dma(lba, in512);
 }
 
 int mk_stage0_storage_write_sectors(uint64_t lba, const uint8_t *in, uint32_t sector_count)
 {
-	const uint32_t max_multi_chunk = 64U;
+	const uint32_t max_multi_chunk = 256U;
 	uint32_t n = 0U;
 
 	if (in == 0 || sector_count == 0U) {
@@ -2987,6 +3684,16 @@ int mk_stage0_storage_capacity_bytes(uint64_t *out_bytes)
 
 	*out_bytes = (uint64_t) sec_count * 512ULL;
 	return 1;
+}
+
+int mk_stage0_storage_flush(void)
+{
+	return msdc0_flush_cache();
+}
+
+void mk_stage0_storage_clr_write_prot_range(uint64_t start_lba, uint64_t sector_count)
+{
+	msdc0_clr_write_prot_range(start_lba, sector_count);
 }
 
 void mk_stage0_storage_pet_wdt(void)
@@ -3301,6 +4008,7 @@ static __attribute__((unused)) void enter_fastboot_fallback(const simplefb_info_
 	uint64_t timeout_ticks;
 	uint8_t menu_dirty = 0U;
 	uint8_t draw_pending = 0U;
+	uint8_t fb_action = MK_FASTBOOT_ACTION_NONE;
 
 	uart_puts_all("[mk] fastboot fallback: bootable labels missing, holding\r\n");
 	if (g_menu_buttons.has_any != 0U) {
@@ -3321,12 +4029,30 @@ static __attribute__((unused)) void enter_fastboot_fallback(const simplefb_info_
 	if (MK_DEVICE_HAS_FASTBOOT_USB != 0) {
 		if (mk_stage0_mtk_usb_fastboot_init() == 0) {
 			uart_puts_all("[mk] fastboot fallback: usb ep0 online\r\n");
-			for (;;) {
-				now_ticks = read_cntpct_el0();
-				mk_stage0_mtk_usb_fastboot_poll();
-				if (timeout_ticks != 0U && (now_ticks - start_ticks) >= timeout_ticks) {
-					uart_puts_all("[mk] fastboot fallback: timeout, rebooting recovery\r\n");
-					arm_recovery_wdt();
+				for (;;) {
+					now_ticks = read_cntpct_el0();
+					mk_stage0_mtk_usb_fastboot_poll();
+					fb_action = mk_stage0_mtk_usb_fastboot_take_action();
+					if (fb_action != MK_FASTBOOT_ACTION_NONE) {
+						uart_puts_all("[mk] fastboot action: ");
+						if (fb_action == MK_FASTBOOT_ACTION_REBOOT_RECOVERY) {
+							uart_puts_all("reboot-recovery\r\n");
+						} else if (fb_action == MK_FASTBOOT_ACTION_REBOOT_BOOTLOADER) {
+							uart_puts_all("reboot-bootloader\r\n");
+						} else if (fb_action == MK_FASTBOOT_ACTION_CONTINUE) {
+							uart_puts_all("continue\r\n");
+						} else {
+							uart_puts_all("reboot\r\n");
+						}
+						delay_ms_calibrated(30U);
+						if (fb_action == MK_FASTBOOT_ACTION_REBOOT_RECOVERY) {
+							arm_recovery_wdt();
+						}
+						arm_normal_wdt();
+					}
+					if (timeout_ticks != 0U && (now_ticks - start_ticks) >= timeout_ticks) {
+						uart_puts_all("[mk] fastboot fallback: timeout, rebooting recovery\r\n");
+						arm_recovery_wdt();
 					delay_ms_calibrated(50U);
 					trigger_recovery_wdt_reset();
 				}
@@ -3370,6 +4096,20 @@ static __attribute__((unused)) void enter_fastboot_fallback(const simplefb_info_
 
 	for (;;) {
 		now_ticks = read_cntpct_el0();
+		fb_action = mk_stage0_mtk_usb_fastboot_take_action();
+		if (fb_action != MK_FASTBOOT_ACTION_NONE) {
+			uart_puts_all("[mk] fastboot action: ");
+			if (fb_action == MK_FASTBOOT_ACTION_REBOOT_RECOVERY) {
+				uart_puts_all("reboot-recovery\r\n");
+			} else {
+				uart_puts_all("reboot\r\n");
+			}
+			delay_ms_calibrated(30U);
+			if (fb_action == MK_FASTBOOT_ACTION_REBOOT_RECOVERY) {
+				arm_recovery_wdt();
+			}
+			arm_normal_wdt();
+		}
 		if (timeout_ticks != 0U && (now_ticks - start_ticks) >= timeout_ticks) {
 			uart_puts_all("[mk] fastboot fallback: timeout, rebooting recovery\r\n");
 			arm_recovery_wdt();
@@ -3409,7 +4149,7 @@ static __attribute__((unused)) void enter_fastboot_fallback(const simplefb_info_
 	}
 }
 
-static int write_para_bcb_recovery(void)
+static int write_para_bcb(uint8_t set_recovery)
 {
 	uint32_t data[128];
 	uint32_t i;
@@ -3424,10 +4164,12 @@ static int write_para_bcb_recovery(void)
 	for (i = 0; i < 128U; i++) {
 		data[i] = 0U;
 	}
-	data[0] = 0x746f6f62U; /* "boot" */
-	data[1] = 0x6365722dU; /* "-rec" */
-	data[2] = 0x7265766fU; /* "over" */
-	data[3] = 0x00000079U; /* "y" */
+	if (set_recovery != 0U) {
+		data[0] = 0x746f6f62U; /* "boot" */
+		data[1] = 0x6365722dU; /* "-rec" */
+		data[2] = 0x7265766fU; /* "over" */
+		data[3] = 0x00000079U; /* "y" */
+	}
 
 	if (!wait_for_mask_clear(base + SDC_STS, SDC_STS_SDCBUSY | SDC_STS_CMDBUSY, 200000U)) {
 		msdc0_reset_host();
@@ -3481,7 +4223,11 @@ static int write_para_bcb_recovery(void)
 		return 0;
 	}
 	mmio_write32(base + MSDC_INT, MSDC_INT_DATA_MASK);
-	uart_puts_all("[mk] BCB write: boot-recovery queued\r\n");
+	if (set_recovery != 0U) {
+		uart_puts_all("[mk] BCB write: boot-recovery queued\r\n");
+	} else {
+		uart_puts_all("[mk] BCB write: normal boot queued\r\n");
+	}
 	return 1;
 }
 
@@ -3517,7 +4263,7 @@ static void arm_recovery_wdt(void)
 	}
 
 	uart_puts_all("[mk] reboot -> recovery via TOPRGU\r\n");
-	(void) write_para_bcb_recovery();
+	(void) write_para_bcb(1U);
 
 	/*
 	 * Generic MTK reboot-mode uses the low nibble in NONRST2. Keep that set
@@ -3579,6 +4325,61 @@ static void arm_recovery_wdt(void)
 	uart_puts_all(" req_irq=0x");
 	uart_puthex64_all(mmio_read32(g_wdt_base + MTK_WDT_REQ_IRQ_EN));
 	uart_puts_all("\r\n");
+}
+
+static void arm_normal_wdt(void)
+{
+	uint32_t reg_norst2;
+
+	if (g_wdt_base == 0) {
+		uart_puts_all("[mk] reboot unavailable (no WDT)\r\n");
+		for (;;) {
+			__asm__ volatile("wfe");
+		}
+	}
+
+	uart_puts_all("[mk] reboot -> normal via TOPRGU\r\n");
+	(void) write_para_bcb(0U);
+
+	/*
+	 * Clear any persisted bootmode/stage bits so the next boot follows
+	 * the normal path.
+	 */
+	reg_norst2 = mmio_read32(g_wdt_base + MTK_WDT_NONRST2);
+	reg_norst2 &= ~MTK_WDT_NONRST2_BOOTMODE_MASK;
+	reg_norst2 &= ~MTK_WDT_NONRST2_STAGE_MASK;
+	mmio_write32(g_wdt_base + MTK_WDT_NONRST2, reg_norst2);
+
+	mmio_write32(g_wdt_base + MTK_WDT_RST, MTK_WDT_RST_RELOAD);
+	mmio_write32(g_wdt_base + MTK_WDT_SWRST, MTK_WDT_SWRST_KEY);
+
+	for (;;) {
+		__asm__ volatile("");
+	}
+}
+
+void mk_stage0_fastboot_action_immediate(uint8_t action)
+{
+	if (action == MK_FASTBOOT_ACTION_NONE) {
+		return;
+	}
+
+	uart_puts_all("[mk] fastboot immediate action: ");
+	if (action == MK_FASTBOOT_ACTION_REBOOT_RECOVERY) {
+		uart_puts_all("reboot-recovery\r\n");
+		delay_ms_calibrated(30U);
+		arm_recovery_wdt();
+		/* no return */
+	} else if (action == MK_FASTBOOT_ACTION_REBOOT_BOOTLOADER) {
+		uart_puts_all("reboot-bootloader\r\n");
+	} else if (action == MK_FASTBOOT_ACTION_CONTINUE) {
+		uart_puts_all("continue\r\n");
+	} else {
+		uart_puts_all("reboot\r\n");
+	}
+
+	delay_ms_calibrated(30U);
+	arm_normal_wdt();
 }
 
 static void parse_simplefb_from_fdt(const void *fdt, simplefb_info_t *info)

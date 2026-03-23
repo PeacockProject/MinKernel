@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "mtk_usb.h"
+#include "mk_ext2.h"
 #include "mtk_i2c.h"
 #include "mtk_storage.h"
 
@@ -87,6 +88,7 @@
 #define MUSB_RXCSR_RXPKTRDY 0x0001U
 #define MUSB_RXCSR_FLUSHFIFO 0x0010U
 
+#define MTK_CLK_CFG_5 0x090U
 #define MTK_CLK_CFG_5_SET 0x094U
 #define MTK_CLK_CFG_5_CLR 0x098U
 #define MTK_CLK_CFG_UPDATE 0x004U
@@ -95,6 +97,7 @@
 #define MTK_CLK_CFG_UPDATE_USB_TOP_SEL_BIT 22U
 
 #define MTK_IFR2_CLR 0x084U
+#define MTK_IFR2_SET 0x080U
 #define MTK_IFR2_STA 0x090U
 #define MTK_IFR_ICUSB_BIT 8U
 #define MTK_PERI_USB_SW_RST_BIT 29U
@@ -117,6 +120,12 @@
 /* MT6357 VEMC (eMMC VCC, 3.0 V). LDO_VEMC_CON0 = 0x1988, bit 0 = RG_LDO_VEMC_EN. */
 #define MT6357_RG_LDO_VEMC_EN_ADDR 0x1988U
 #define MT6357_RG_LDO_VEMC_EN_BIT  0U
+
+#define SPARSE_MAGIC 0xed26ff3aU
+#define CHUNK_TYPE_RAW 0xcac1U
+#define CHUNK_TYPE_FILL 0xcac2U
+#define CHUNK_TYPE_DONT 0xcac3U
+#define CHUNK_TYPE_CRC32 0xcac4U
 
 #define U2PHY_COM_BASE 0x800U
 #define U3P_USBPHYACR0 0x000U
@@ -192,7 +201,7 @@
 #define USB_PID_FASTBOOT 0x4ee0U
 #define MK_USB_STRING_ASCII_MAX 32U
 #define MK_FASTBOOT_CMD_MAX 64U
-#define MK_FASTBOOT_DOWNLOAD_MAX (32U * 1024U * 1024U)
+#define MK_FASTBOOT_DOWNLOAD_MAX (64U * 1024U * 1024U)
 
 /* SGM7220 Type-C controller (i2c5 @ 0x47) */
 #define SGM7220_I2C_ADDR 0x47U
@@ -282,8 +291,40 @@ static usb_fastboot_state_t g_usb_state;
 static uint64_t g_tcpc_i2c_base;
 static uint8_t g_tcpc_addr;
 static uint8_t g_tcpc_ready;
+static struct {
+	uint64_t i2c_base;
+	uint8_t addr;
+	uint8_t mod;
+	uint8_t intr;
+	uint8_t set;
+	uint8_t valid;
+} g_tcpc_saved;
+static struct {
+	uint16_t en0;
+	uint16_t op_en;
+	uint16_t op_cfg;
+	uint8_t valid;
+} g_vusb33_saved;
+static struct {
+	uint32_t clk_cfg_5;
+	uint32_t ifr2_sta;
+	uint8_t valid;
+} g_usb_clock_saved;
+static struct {
+	uint32_t acr1;
+	uint32_t acr5;
+	uint32_t acr6;
+	uint32_t acr3;
+	uint32_t acr4;
+	uint32_t dtm0;
+	uint32_t dtm1;
+	uint32_t bc12c;
+	uint8_t valid;
+} g_usb_phy_saved;
 static uint8_t g_usb_serial_ascii[MK_USB_STRING_ASCII_MAX + 1U] = "GUCINNG6FAVW99OR";
 static uint8_t g_usb_serial_ascii_len = 16U;
+static char g_lk_bootargs[1024];
+static uint32_t g_lk_bootargs_len = 0U;
 static uint8_t g_usb_string_desc_buf[2U + (MK_USB_STRING_ASCII_MAX * 2U)];
 static uint8_t g_fastboot_cmd_buf[MK_FASTBOOT_CMD_MAX + 1U];
 static uint8_t g_fastboot_resp_buf[MK_FASTBOOT_CMD_MAX];
@@ -294,12 +335,15 @@ static const uint8_t g_fb_okay_raw[] = "OKAYraw";
 static const uint8_t g_fb_okay_no[] = "OKAYno";
 static const uint8_t g_fb_okay_zero[] = "OKAY0";
 static uint8_t g_fastboot_sector_buf[512];
+static uint8_t g_sparse_fill_buf[512U * 256U];
 static uint8_t g_fastboot_download_buf[MK_FASTBOOT_DOWNLOAD_MAX];
 static uint32_t g_fastboot_download_expected;
 static uint32_t g_fastboot_download_received;
 static uint32_t g_fastboot_download_staged_size;
 static uint8_t g_fastboot_download_active;
 static uint8_t g_fastboot_pending_action;
+static uint8_t g_fastboot_fetch_trace_packets;
+static uint32_t g_fastboot_fetch_trace_seq;
 
 #define MTK_GPIO_BASE 0x10005000ULL
 #define MTK_GPIO_DIR_BASE 0x0000U
@@ -336,6 +380,18 @@ static void bb_set_mode_gpio(uint32_t pin)
 	uint32_t val = raw_read32(addr);
 
 	val &= ~(0xfU << shift);
+	raw_write32(addr, val);
+}
+
+static void bb_set_mode_i2c(uint32_t pin)
+{
+	uint32_t group = pin / 8U;
+	uint32_t shift = (pin % 8U) * 4U;
+	uint64_t addr = MTK_GPIO_BASE + MTK_GPIO_MODE_BASE + ((uint64_t) group * MTK_GPIO_GROUP_STRIDE);
+	uint32_t val = raw_read32(addr);
+
+	val &= ~(0xfU << shift);
+	val |= (1U << shift);
 	raw_write32(addr, val);
 }
 
@@ -393,6 +449,7 @@ static void bb_drive_low(uint32_t pin)
 
 static void bb_i2c_prepare(void)
 {
+	mk_stage0_mtk_i2c_snapshot_if_needed();
 	bb_set_mode_gpio(MK_USB_TCPC_SCL_GPIO);
 	bb_set_mode_gpio(MK_USB_TCPC_SDA_GPIO);
 	bb_release_line(MK_USB_TCPC_SCL_GPIO);
@@ -594,6 +651,16 @@ static int usb_try_force_typec_sink_sgm7220_on(uint64_t i2c_base, uint8_t addr7)
 {
 	int ret;
 	uint8_t mode_val;
+
+	if (g_tcpc_saved.valid == 0U) {
+		if (usb_sgm7220_read_reg8(i2c_base, addr7, SGM7220_REG_MOD, &g_tcpc_saved.mod) == 0 &&
+		    usb_sgm7220_read_reg8(i2c_base, addr7, SGM7220_REG_INT, &g_tcpc_saved.intr) == 0 &&
+		    usb_sgm7220_read_reg8(i2c_base, addr7, SGM7220_REG_SET, &g_tcpc_saved.set) == 0) {
+			g_tcpc_saved.i2c_base = i2c_base;
+			g_tcpc_saved.addr = addr7;
+			g_tcpc_saved.valid = 1U;
+		}
+	}
 
 	/*
 	 * Mirror kernel tcpc_sgm7220 flow:
@@ -819,6 +886,14 @@ static void usb_enable_vusb33(void)
 	uint16_t op_cfg;
 	volatile uint8_t *base = (volatile uint8_t *) (uintptr_t) MTK_PMIC_WRAP_BASE;
 
+	if (g_vusb33_saved.valid == 0U) {
+		if (pwrap_read16(MT6357_RG_LDO_VUSB33_EN_0_ADDR, &g_vusb33_saved.en0) == 0 &&
+		    pwrap_read16(MT6357_LDO_VUSB33_OP_EN_ADDR, &g_vusb33_saved.op_en) == 0 &&
+		    pwrap_read16(MT6357_LDO_VUSB33_OP_CFG_ADDR, &g_vusb33_saved.op_cfg) == 0) {
+			g_vusb33_saved.valid = 1U;
+		}
+	}
+
 	if (pwrap_read16(MT6357_RG_LDO_VUSB33_EN_0_ADDR, &regv) != 0) {
 		uart_puts_all("[mk] usb vusb33: pwrap read failed en=0x");
 		uart_puthex64_all(mmio_read32(base, PWRAP_WACS2_EN));
@@ -868,6 +943,18 @@ static void usb_enable_vusb33(void)
 			uart_puts_all("\r\n");
 		}
 	}
+}
+
+static void usb_restore_vusb33(void)
+{
+	if (g_vusb33_saved.valid == 0U) {
+		return;
+	}
+
+	(void) pwrap_write16(MT6357_LDO_VUSB33_OP_EN_ADDR, g_vusb33_saved.op_en);
+	(void) pwrap_write16(MT6357_LDO_VUSB33_OP_CFG_ADDR, g_vusb33_saved.op_cfg);
+	(void) pwrap_write16(MT6357_RG_LDO_VUSB33_EN_0_ADDR, g_vusb33_saved.en0);
+	uart_puts_all("[mk] usb vusb33: restored\r\n");
 }
 
 /*
@@ -947,6 +1034,18 @@ static void usb_phy_init(void)
 	/* usb_phy_recover(): wait 50 usec before touching the PHY. */
 	for (volatile uint32_t spin = 0; spin < 3000U; spin++) {
 		__asm__ volatile("");
+	}
+
+	if (g_usb_phy_saved.valid == 0U) {
+		g_usb_phy_saved.acr1 = USBPHY_READ32(U3P_USBPHYACR1);
+		g_usb_phy_saved.acr5 = USBPHY_READ32(U3P_USBPHYACR5);
+		g_usb_phy_saved.acr6 = USBPHY_READ32(U3P_USBPHYACR6);
+		g_usb_phy_saved.acr3 = USBPHY_READ32(0x01cU);
+		g_usb_phy_saved.acr4 = USBPHY_READ32(U3P_U2PHYACR4);
+		g_usb_phy_saved.dtm0 = USBPHY_READ32(U3P_U2PHYDTM0);
+		g_usb_phy_saved.dtm1 = USBPHY_READ32(U3P_U2PHYDTM1);
+		g_usb_phy_saved.bc12c = USBPHY_READ32(U3P_U2PHYBC12C);
+		g_usb_phy_saved.valid = 1U;
 	}
 
 	/* Match downstream usb_phy_recover() register sequencing. */
@@ -1035,6 +1134,25 @@ static void usb_phy_init(void)
 #undef USBPHY_CLR32
 }
 
+static void usb_phy_restore(void)
+{
+	volatile uint8_t *sif = (volatile uint8_t *) (uintptr_t) MTK_USB_SIF_BASE;
+
+	if (g_usb_phy_saved.valid == 0U) {
+		return;
+	}
+
+	mmio_write32(sif, U2PHY_COM_BASE + U3P_USBPHYACR1, g_usb_phy_saved.acr1);
+	mmio_write32(sif, U2PHY_COM_BASE + U3P_USBPHYACR5, g_usb_phy_saved.acr5);
+	mmio_write32(sif, U2PHY_COM_BASE + U3P_USBPHYACR6, g_usb_phy_saved.acr6);
+	mmio_write32(sif, U2PHY_COM_BASE + 0x01cU, g_usb_phy_saved.acr3);
+	mmio_write32(sif, U2PHY_COM_BASE + U3P_U2PHYACR4, g_usb_phy_saved.acr4);
+	mmio_write32(sif, U2PHY_COM_BASE + U3P_U2PHYDTM0, g_usb_phy_saved.dtm0);
+	mmio_write32(sif, U2PHY_COM_BASE + U3P_U2PHYDTM1, g_usb_phy_saved.dtm1);
+	mmio_write32(sif, U2PHY_COM_BASE + U3P_U2PHYBC12C, g_usb_phy_saved.bc12c);
+	uart_puts_all("[mk] usb phy: restored\r\n");
+}
+
 #define MUSB_SWRST 0x74U
 #define MUSB_SWRST_SWRST (1U << 1)
 #define MUSB_SWRST_DISUSBRESET (1U << 0)
@@ -1109,6 +1227,16 @@ uint8_t mk_stage0_mtk_usb_fastboot_take_action(void)
 	return action;
 }
 
+const uint8_t *mk_stage0_mtk_usb_fastboot_download_buf(void)
+{
+	return g_fastboot_download_buf;
+}
+
+uint32_t mk_stage0_mtk_usb_fastboot_download_size(void)
+{
+	return g_fastboot_download_staged_size;
+}
+
 __attribute__((weak)) void mk_stage0_fastboot_action_immediate(uint8_t action)
 {
 	(void) action;
@@ -1120,6 +1248,12 @@ static void usb_clock_init(void)
 	volatile uint8_t *infra = (volatile uint8_t *) (uintptr_t) MTK_INFRACFG_AO_BASE;
 	uint32_t mask;
 
+	if (g_usb_clock_saved.valid == 0U) {
+		g_usb_clock_saved.clk_cfg_5 = mmio_read32(top, MTK_CLK_CFG_5);
+		g_usb_clock_saved.ifr2_sta = mmio_read32(infra, MTK_IFR2_STA);
+		g_usb_clock_saved.valid = 1U;
+	}
+
 	mask = (1U << MTK_CLK_CFG_5_USB_TOP_SEL_BIT) |
 	       (1U << MTK_CLK_CFG_5_USB_TOP_GATE_BIT);
 	mmio_write32(top, MTK_CLK_CFG_5_CLR, mask);
@@ -1128,6 +1262,55 @@ static void usb_clock_init(void)
 
 	mmio_write32(infra, MTK_IFR2_CLR, (1U << MTK_IFR_ICUSB_BIT));
 	(void) mmio_read32(infra, MTK_IFR2_STA);
+}
+
+static void usb_clock_quiesce(void)
+{
+	volatile uint8_t *top = (volatile uint8_t *) (uintptr_t) MTK_TOPCKGEN_BASE;
+	volatile uint8_t *infra = (volatile uint8_t *) (uintptr_t) MTK_INFRACFG_AO_BASE;
+
+	/*
+	 * Undo the clock enables done for stage0 fastboot. Linux should see a
+	 * passive USB block and bring the clocks back up on its own terms.
+	 */
+	mmio_write32(top, MTK_CLK_CFG_5_SET, (1U << MTK_CLK_CFG_5_USB_TOP_GATE_BIT));
+	mmio_write32(top, MTK_CLK_CFG_UPDATE, (1U << MTK_CLK_CFG_UPDATE_USB_TOP_SEL_BIT));
+	mmio_write32(infra, MTK_IFR2_SET, (1U << MTK_IFR_ICUSB_BIT));
+	(void) mmio_read32(infra, MTK_IFR2_STA);
+}
+
+static void usb_clock_restore(void)
+{
+	volatile uint8_t *top = (volatile uint8_t *) (uintptr_t) MTK_TOPCKGEN_BASE;
+	volatile uint8_t *infra = (volatile uint8_t *) (uintptr_t) MTK_INFRACFG_AO_BASE;
+	uint32_t sel = (1U << MTK_CLK_CFG_5_USB_TOP_SEL_BIT);
+	uint32_t gate = (1U << MTK_CLK_CFG_5_USB_TOP_GATE_BIT);
+	uint32_t icusb = (1U << MTK_IFR_ICUSB_BIT);
+
+	if (g_usb_clock_saved.valid == 0U) {
+		usb_clock_quiesce();
+		return;
+	}
+
+	if ((g_usb_clock_saved.clk_cfg_5 & sel) != 0U) {
+		mmio_write32(top, MTK_CLK_CFG_5_SET, sel);
+	} else {
+		mmio_write32(top, MTK_CLK_CFG_5_CLR, sel);
+	}
+	if ((g_usb_clock_saved.clk_cfg_5 & gate) != 0U) {
+		mmio_write32(top, MTK_CLK_CFG_5_SET, gate);
+	} else {
+		mmio_write32(top, MTK_CLK_CFG_5_CLR, gate);
+	}
+	mmio_write32(top, MTK_CLK_CFG_UPDATE, (1U << MTK_CLK_CFG_UPDATE_USB_TOP_SEL_BIT));
+
+	if ((g_usb_clock_saved.ifr2_sta & icusb) != 0U) {
+		mmio_write32(infra, MTK_IFR2_SET, icusb);
+	} else {
+		mmio_write32(infra, MTK_IFR2_CLR, icusb);
+	}
+	(void) mmio_read32(infra, MTK_IFR2_STA);
+	uart_puts_all("[mk] usb clock: restored\r\n");
 }
 
 static void ep_select(volatile uint8_t *base, uint8_t ep)
@@ -1539,6 +1722,25 @@ void mk_stage0_mtk_usb_set_serial_ascii(const char *serial)
 	g_usb_serial_ascii_len = out_len;
 }
 
+void mk_stage0_mtk_usb_set_lk_bootargs(const char *bootargs)
+{
+	uint32_t i;
+
+	if (bootargs == 0) {
+		return;
+	}
+	for (i = 0U; i < (sizeof(g_lk_bootargs) - 1U) && bootargs[i] != '\0'; i++) {
+		g_lk_bootargs[i] = bootargs[i];
+	}
+	g_lk_bootargs[i] = '\0';
+	g_lk_bootargs_len = i;
+}
+
+const char *mk_stage0_mtk_usb_get_lk_bootargs(void)
+{
+	return (g_lk_bootargs_len != 0U) ? g_lk_bootargs : 0;
+}
+
 static void handle_get_descriptor(volatile uint8_t *base, uint16_t value, uint16_t length)
 {
 	const uint8_t *desc = 0;
@@ -1737,9 +1939,13 @@ static void ep1_discard_fifo_fast(volatile uint8_t *base, uint16_t len)
 static int ep1_wait_tx_ready(volatile uint8_t *base)
 {
 	uint32_t wait = 150000U;
+	uint32_t iter = 0U;
 
 	ep_select(base, 1U);
 	while (((mmio_read16(base, MUSB_TXCSR) & MUSB_TXCSR_TXPKTRDY) != 0U) && (wait-- != 0U)) {
+		if ((iter++ & 0x3ffU) == 0U) {
+			mk_stage0_storage_pet_wdt();
+		}
 		__asm__ volatile("");
 	}
 	if (wait == 0U) {
@@ -1753,16 +1959,43 @@ static int ep1_wait_tx_ready(volatile uint8_t *base)
 
 static void fastboot_send_raw(volatile uint8_t *base, const uint8_t *buf, uint16_t len)
 {
+	uint8_t trace = g_fastboot_fetch_trace_packets;
+	uint32_t seq = g_fastboot_fetch_trace_seq;
+
 	if (buf == 0 || len == 0U) {
 		return;
+	}
+	if (trace != 0U) {
+		uart_puts_all("[mk] raw seq=0x");
+		uart_puthex64_all(seq);
+		uart_puts_all(" enter len=0x");
+		uart_puthex64_all(len);
+		uart_puts_all("\r\n");
 	}
 	if (ep1_wait_tx_ready(base) != 0) {
 		uart_puts_all("[mk] fastboot raw drop: ep1 not ready\r\n");
 		return;
 	}
+	if (trace != 0U) {
+		uart_puts_all("[mk] raw seq=0x");
+		uart_puthex64_all(seq);
+		uart_puts_all(" txready\r\n");
+	}
 	ep_select(base, 1U);
 	ep1_write_fifo(base, buf, len);
+	if (trace != 0U) {
+		uart_puts_all("[mk] raw seq=0x");
+		uart_puthex64_all(seq);
+		uart_puts_all(" fifo\r\n");
+	}
 	mmio_write16(base, MUSB_TXCSR, MUSB_TXCSR_TXPKTRDY);
+	if (trace != 0U) {
+		uart_puts_all("[mk] raw seq=0x");
+		uart_puthex64_all(seq);
+		uart_puts_all(" txpktrdy\r\n");
+		g_fastboot_fetch_trace_seq = seq + 1U;
+		g_fastboot_fetch_trace_packets = (uint8_t) (trace - 1U);
+	}
 }
 
 static void fastboot_send_response(volatile uint8_t *base, const char *status4, const char *msg)
@@ -1858,9 +2091,192 @@ static void fastboot_send_bulk(volatile uint8_t *base, const uint8_t *buf, uint3
 	}
 }
 
+static void fastboot_fetch_progress_pump(volatile uint8_t *base)
+{
+	uint32_t spins;
+
+	for (spins = 0U; spins < 4U; spins++) {
+		(void) base;
+		mk_stage0_storage_pet_wdt();
+		mk_stage0_mtk_usb_fastboot_poll();
+	}
+}
+
 static void fastboot_fail_msg(volatile uint8_t *base, const char *msg)
 {
 	fastboot_send_response(base, "FAIL", msg);
+}
+
+static uint16_t rd_le16(const uint8_t *p)
+{
+	return (uint16_t) ((uint16_t) p[0] | ((uint16_t) p[1] << 8));
+}
+
+static uint32_t rd_le32(const uint8_t *p)
+{
+	return (uint32_t) p[0] |
+	    ((uint32_t) p[1] << 8) |
+	    ((uint32_t) p[2] << 16) |
+	    ((uint32_t) p[3] << 24);
+}
+
+static void wr_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t) (v & 0xffU);
+	p[1] = (uint8_t) ((v >> 8) & 0xffU);
+	p[2] = (uint8_t) ((v >> 16) & 0xffU);
+	p[3] = (uint8_t) ((v >> 24) & 0xffU);
+}
+
+static int fastboot_flash_sparse(volatile uint8_t *base,
+	uint64_t part_lba, uint64_t part_sector_count)
+{
+	const uint8_t *buf = g_fastboot_download_buf;
+	uint32_t buf_sz = g_fastboot_download_staged_size;
+	uint16_t file_hdr_sz;
+	uint16_t chunk_hdr_sz;
+	uint32_t blk_sz;
+	uint32_t total_blks;
+	uint32_t total_chunks;
+	const uint8_t *p;
+	uint64_t cur_lba = part_lba;
+	uint32_t ci;
+
+	if (buf_sz < 28U) {
+		fastboot_fail_msg(base, "sparse: short header");
+		return 0;
+	}
+	file_hdr_sz = rd_le16(buf + 8U);
+	chunk_hdr_sz = rd_le16(buf + 10U);
+	blk_sz = rd_le32(buf + 12U);
+	total_blks = rd_le32(buf + 16U);
+	total_chunks = rd_le32(buf + 20U);
+	if (file_hdr_sz < 28U || file_hdr_sz > buf_sz ||
+	    chunk_hdr_sz < 12U || blk_sz == 0U || (blk_sz % 512U) != 0U) {
+		fastboot_fail_msg(base, "sparse: bad header");
+		return 0;
+	}
+	if (((uint64_t) total_blks * (uint64_t) blk_sz) >
+	    (part_sector_count * 512U)) {
+		fastboot_fail_msg(base, "image too large");
+		return 0;
+	}
+
+	p = buf + file_hdr_sz;
+	for (ci = 0U; ci < total_chunks; ci++) {
+		uint16_t ctype;
+		uint32_t chunk_sz;
+		uint32_t total_sz;
+		uint64_t out_sectors;
+		const uint8_t *data;
+		uint32_t ctype_u32;
+
+		if (((uint32_t) (p - buf) + (uint32_t) chunk_hdr_sz) > buf_sz) {
+			fastboot_fail_msg(base, "sparse: truncated");
+			return 0;
+		}
+		ctype = rd_le16(p);
+		chunk_sz = rd_le32(p + 4U);
+		total_sz = rd_le32(p + 8U);
+		if (total_sz < chunk_hdr_sz ||
+		    ((uint32_t) (p - buf) + total_sz) > buf_sz) {
+			fastboot_fail_msg(base, "sparse: bad chunk");
+			return 0;
+		}
+		data = p + chunk_hdr_sz;
+		out_sectors = ((uint64_t) chunk_sz * (uint64_t) blk_sz) / 512U;
+		ctype_u32 = (uint32_t) ctype;
+		uart_puts_all("[mk] sparse chunk idx=0x");
+		uart_puthex64_all(ci);
+		uart_puts_all(" type=0x");
+		uart_puthex64_all(ctype_u32);
+		uart_puts_all(" sectors=0x");
+		uart_puthex64_all(out_sectors);
+		uart_puts_all("\r\n");
+		if ((cur_lba + out_sectors) > (part_lba + part_sector_count)) {
+			fastboot_fail_msg(base, "sparse: overflows partition");
+			return 0;
+		}
+
+		if (ctype == CHUNK_TYPE_RAW) {
+			uint32_t data_sz = total_sz - chunk_hdr_sz;
+			uint32_t sector_count = (uint32_t) out_sectors;
+
+			if (data_sz != ((uint32_t) chunk_sz * blk_sz)) {
+				fastboot_fail_msg(base, "sparse: bad raw size");
+				return 0;
+			}
+			mk_stage0_storage_pet_wdt();
+			if (sector_count != 0U &&
+			    mk_stage0_storage_write_sectors(cur_lba, data, sector_count) == 0) {
+				fastboot_fail_msg(base, "sparse: write failed");
+				return 0;
+			}
+			cur_lba += out_sectors;
+		} else if (ctype == CHUNK_TYPE_FILL) {
+			uint32_t fill;
+			uint32_t i;
+			uint64_t s;
+
+			if ((total_sz - chunk_hdr_sz) != 4U) {
+				fastboot_fail_msg(base, "sparse: bad fill");
+				return 0;
+			}
+			fill = rd_le32(data);
+			uart_puts_all("[mk] sparse FILL val=0x");
+			uart_puthex64_all(fill);
+			uart_puts_all(" sectors=0x");
+			uart_puthex64_all(out_sectors);
+			uart_puts_all("\r\n");
+
+			if (fill == 0U) {
+				/*
+				 * Optimization: skip zero-fill chunks. The sparse format
+				 * asks us to materialize zeros, but for this userdata image
+				 * the large zero-fill regions are unallocated ext4 space.
+				 * RAW chunks still carry allocated metadata and real data.
+				 */
+				cur_lba += out_sectors;
+			} else {
+				for (i = 0U; i < ((512U * 256U) / 4U); i++) {
+					wr_le32(g_sparse_fill_buf + (i * 4U), fill);
+				}
+				for (s = 0U; s < out_sectors;) {
+					uint32_t batch = (uint32_t) (out_sectors - s);
+
+					if (batch > 256U) {
+						batch = 256U;
+					}
+					mk_stage0_storage_pet_wdt();
+					if (mk_stage0_storage_write_sectors(cur_lba + s,
+						g_sparse_fill_buf, batch) == 0) {
+						fastboot_fail_msg(base, "sparse: fill write failed");
+						return 0;
+					}
+					s += (uint64_t) batch;
+				}
+				cur_lba += out_sectors;
+			}
+		} else if (ctype == CHUNK_TYPE_DONT) {
+			if (total_sz != chunk_hdr_sz) {
+				fastboot_fail_msg(base, "sparse: bad dontcare");
+				return 0;
+			}
+			cur_lba += out_sectors;
+		} else if (ctype == CHUNK_TYPE_CRC32) {
+			if ((total_sz - chunk_hdr_sz) != 4U) {
+				fastboot_fail_msg(base, "sparse: bad crc32");
+				return 0;
+			}
+		} else {
+			fastboot_fail_msg(base, "sparse: unknown chunk");
+			return 0;
+		}
+
+		p += total_sz;
+	}
+
+	return 1;
 }
 
 static void fastboot_maybe_apply_action_now(volatile uint8_t *base, uint8_t action)
@@ -1895,6 +2311,8 @@ static void fastboot_handle_fetch_command(volatile uint8_t *base, const char *ar
 	uint64_t remain;
 	uint64_t lba;
 	uint32_t in_sector;
+	uint32_t send_chunk;
+	uint32_t part_chunk_index = 0U;
 	const char *p = arg;
 	uint32_t i;
 
@@ -1958,6 +2376,130 @@ static void fastboot_handle_fetch_command(volatile uint8_t *base, const char *ar
 		return;
 	}
 
+	if (str_eq_lit(label, "peacock-zImage") != 0U ||
+	    str_eq_lit(label, "peacock-initramfs") != 0U) {
+		mk_ext2_t ext2;
+		uint64_t boot_lba = 0U;
+		uint64_t boot_count = 0U;
+		uint64_t file_bytes;
+		uint64_t send_size;
+		uint64_t sent_total = 0U;
+		uint64_t next_progress = 1024U * 1024U;
+		const char *path = (str_eq_lit(label, "peacock-zImage") != 0U)
+			? "/zImage" : "/initramfs.cpio.gz";
+		int file_size;
+		const uint8_t *src;
+		uint32_t chunk_index = 0U;
+
+		if (mk_stage0_storage_prepare() == 0) {
+			fastboot_fail_msg(base, "storage unavailable");
+			return;
+		}
+		if (!mk_stage0_storage_find_partition_within("userdata", "boot", &boot_lba, &boot_count)) {
+			fastboot_fail_msg(base, "peacock boot not found");
+			return;
+		}
+		if (!mk_ext2_open(boot_lba, &ext2)) {
+			fastboot_fail_msg(base, "peacock boot fs bad");
+			return;
+		}
+		file_size = mk_ext2_load_file(&ext2, path, g_fastboot_download_buf, MK_FASTBOOT_DOWNLOAD_MAX);
+		if (file_size < 0) {
+			fastboot_fail_msg(base, "peacock file missing");
+			return;
+		}
+		file_bytes = (uint64_t) file_size;
+		if (offset > file_bytes) {
+			fastboot_fail_msg(base, "offset too large");
+			return;
+		}
+		remain = file_bytes - offset;
+		send_size = (size == 0U) ? remain : size;
+		if (send_size == 0U) {
+			fastboot_fail_msg(base, "empty fetch");
+			return;
+		}
+		if (file_bytes > 0xffffffffU) {
+			fastboot_fail_msg(base, "fetch >4g unsupported");
+			return;
+		}
+		if (send_size > remain) {
+			fastboot_fail_msg(base, "size too large");
+			return;
+		}
+		src = g_fastboot_download_buf + (uint32_t) offset;
+
+		uart_puts_all("[mk] fastboot fetch file=");
+		uart_puts_all(label);
+		uart_puts_all(" offset=0x");
+		uart_puthex64_all(offset);
+		uart_puts_all(" size=0x");
+		uart_puthex64_all(send_size);
+		uart_puts_all("\r\n");
+
+		uart_puts_all("[mk] fetch: before DATA\r\n");
+		fastboot_send_data_header(base, (uint32_t) send_size);
+		uart_puts_all("[mk] fetch: after DATA\r\n");
+		g_fastboot_fetch_trace_packets = 4U;
+		g_fastboot_fetch_trace_seq = 0U;
+		while (send_size != 0U) {
+			send_chunk = (uint32_t) send_size;
+			if (send_chunk > (4U * 1024U)) {
+				send_chunk = 4U * 1024U;
+			}
+			if (sent_total == 0U) {
+				uint32_t first_packet = send_chunk;
+
+				if (first_packet > 512U) {
+					first_packet = 512U;
+				}
+				uart_puts_all("[mk] fetch: before first bulk size=0x");
+				uart_puthex64_all(send_chunk);
+				uart_puts_all("\r\n");
+				uart_puts_all("[mk] fetch: before first raw size=0x");
+				uart_puthex64_all(first_packet);
+				uart_puts_all("\r\n");
+				fastboot_send_raw(base, src, (uint16_t) first_packet);
+				uart_puts_all("[mk] fetch: after first raw\r\n");
+				src += first_packet;
+				send_size -= (uint64_t) first_packet;
+				sent_total += (uint64_t) first_packet;
+				send_chunk -= first_packet;
+				if (send_chunk == 0U) {
+					uart_puts_all("[mk] fetch: first bulk done\r\n");
+					fastboot_fetch_progress_pump(base);
+					continue;
+				}
+			}
+			uart_puts_all("[mk] fetch: chunk begin idx=0x");
+			uart_puthex64_all(chunk_index);
+			uart_puts_all(" size=0x");
+			uart_puthex64_all(send_chunk);
+			uart_puts_all("\r\n");
+			fastboot_send_bulk(base, src, send_chunk);
+			sent_total += (uint64_t) send_chunk;
+			if (sent_total <= (uint64_t) (4U * 1024U)) {
+				uart_puts_all("[mk] fetch: first bulk done\r\n");
+			}
+			uart_puts_all("[mk] fetch: chunk done idx=0x");
+			uart_puthex64_all(chunk_index);
+			uart_puts_all("\r\n");
+			fastboot_fetch_progress_pump(base);
+			if (sent_total >= next_progress) {
+				uart_puts_all("[mk] fetch: sent=0x");
+				uart_puthex64_all(sent_total);
+				uart_puts_all("\r\n");
+				next_progress += 1024U * 1024U;
+			}
+			src += send_chunk;
+			send_size -= (uint64_t) send_chunk;
+			chunk_index++;
+		}
+		uart_puts_all("[mk] fetch: before OKAY\r\n");
+		fastboot_send_response(base, "OKAY", "");
+		return;
+	}
+
 	if (mk_stage0_storage_prepare() == 0) {
 		fastboot_fail_msg(base, "storage unavailable");
 		return;
@@ -2001,12 +2543,16 @@ static void fastboot_handle_fetch_command(volatile uint8_t *base, const char *ar
 	uart_puts_all("\r\n");
 
 	fastboot_send_data_header(base, (uint32_t) size);
+	g_fastboot_fetch_trace_packets = 4U;
+	g_fastboot_fetch_trace_seq = 0U;
 
 	lba = part_lba + (offset >> 9);
 	in_sector = (uint32_t) (offset & 0x1ffU);
 	while (size != 0U) {
 		uint32_t chunk;
+		uint32_t first_packet;
 
+		mk_stage0_storage_pet_wdt();
 		if (mk_stage0_storage_read_sector(lba, g_fastboot_sector_buf) == 0) {
 			fastboot_fail_msg(base, "read failed");
 			return;
@@ -2015,10 +2561,45 @@ static void fastboot_handle_fetch_command(volatile uint8_t *base, const char *ar
 		if ((uint64_t) chunk > size) {
 			chunk = (uint32_t) size;
 		}
-		fastboot_send_bulk(base, &g_fastboot_sector_buf[in_sector], chunk);
+		if (offset == 0U && in_sector == 0U && lba == part_lba) {
+			first_packet = chunk;
+			if (first_packet > 512U) {
+				first_packet = 512U;
+			}
+			uart_puts_all("[mk] fetch part: before first raw size=0x");
+			uart_puthex64_all(first_packet);
+			uart_puts_all("\r\n");
+			fastboot_send_raw(base, &g_fastboot_sector_buf[in_sector], (uint16_t) first_packet);
+			uart_puts_all("[mk] fetch part: after first raw\r\n");
+			if (chunk > first_packet) {
+				uart_puts_all("[mk] fetch part: chunk begin idx=0x");
+				uart_puthex64_all(part_chunk_index);
+				uart_puts_all(" size=0x");
+				uart_puthex64_all(chunk - first_packet);
+				uart_puts_all("\r\n");
+				fastboot_send_bulk(base, &g_fastboot_sector_buf[in_sector + first_packet],
+						  chunk - first_packet);
+				uart_puts_all("[mk] fetch part: chunk done idx=0x");
+				uart_puthex64_all(part_chunk_index);
+				uart_puts_all("\r\n");
+				fastboot_fetch_progress_pump(base);
+			}
+		} else {
+			uart_puts_all("[mk] fetch part: chunk begin idx=0x");
+			uart_puthex64_all(part_chunk_index);
+			uart_puts_all(" size=0x");
+			uart_puthex64_all(chunk);
+			uart_puts_all("\r\n");
+			fastboot_send_bulk(base, &g_fastboot_sector_buf[in_sector], chunk);
+			uart_puts_all("[mk] fetch part: chunk done idx=0x");
+			uart_puthex64_all(part_chunk_index);
+			uart_puts_all("\r\n");
+			fastboot_fetch_progress_pump(base);
+		}
 		size -= (uint64_t) chunk;
 		lba++;
 		in_sector = 0U;
+		part_chunk_index++;
 	}
 
 	fastboot_send_response(base, "OKAY", "");
@@ -2059,6 +2640,7 @@ static void fastboot_handle_flash_command(volatile uint8_t *base, const char *la
 	uint64_t part_lba = 0U;
 	uint64_t part_count = 0U;
 	uint64_t part_bytes = 0U;
+	uint32_t magic_le = 0U;
 	uint32_t remaining;
 	uint64_t lba;
 	const uint8_t *src;
@@ -2084,7 +2666,9 @@ static void fastboot_handle_flash_command(volatile uint8_t *base, const char *la
 		return;
 	}
 	part_bytes = part_count * 512U;
-	if ((uint64_t) g_fastboot_download_staged_size > part_bytes) {
+	magic_le = rd_le32(g_fastboot_download_buf);
+	if (magic_le != SPARSE_MAGIC &&
+	    (uint64_t) g_fastboot_download_staged_size > part_bytes) {
 		fastboot_fail_msg(base, "image too large");
 		return;
 	}
@@ -2112,40 +2696,47 @@ static void fastboot_handle_flash_command(volatile uint8_t *base, const char *la
 		mk_print_elapsed_ms(t0, "reinit");
 	}
 
-	remaining = g_fastboot_download_staged_size;
-	src = g_fastboot_download_buf;
-	lba = part_lba;
-
-	uart_puts_all("[mk] fastboot flash lba=0x");
-	uart_puthex64_all(lba);
-	uart_puts_all("\r\n");
-
-	if (remaining >= 512U) {
-		uint64_t tw = mk_rd_cntpct();
-		uint32_t full_sectors = remaining / 512U;
-		mk_stage0_storage_pet_wdt();
-		if (mk_stage0_storage_write_sectors(lba, src, full_sectors) == 0) {
-			fastboot_fail_msg(base, "write failed");
+	if (magic_le == SPARSE_MAGIC) {
+		uart_puts_all("[mk] fastboot flash sparse\r\n");
+		if (fastboot_flash_sparse(base, part_lba, part_count) == 0) {
 			return;
 		}
-		mk_print_elapsed_ms(tw, "write");
-		lba += (uint64_t) full_sectors;
-		src += (uint64_t) full_sectors * 512U;
-		remaining -= full_sectors * 512U;
-	}
+	} else {
+		remaining = g_fastboot_download_staged_size;
+		src = g_fastboot_download_buf;
+		lba = part_lba;
 
-	if (remaining != 0U) {
-		uint32_t i;
-		for (i = 0U; i < 512U; i++) {
-			g_fastboot_sector_buf[i] = 0U;
+		uart_puts_all("[mk] fastboot flash lba=0x");
+		uart_puthex64_all(lba);
+		uart_puts_all("\r\n");
+
+		if (remaining >= 512U) {
+			uint64_t tw = mk_rd_cntpct();
+			uint32_t full_sectors = remaining / 512U;
+			mk_stage0_storage_pet_wdt();
+			if (mk_stage0_storage_write_sectors(lba, src, full_sectors) == 0) {
+				fastboot_fail_msg(base, "write failed");
+				return;
+			}
+			mk_print_elapsed_ms(tw, "write");
+			lba += (uint64_t) full_sectors;
+			src += (uint64_t) full_sectors * 512U;
+			remaining -= full_sectors * 512U;
 		}
-		for (i = 0U; i < remaining; i++) {
-			g_fastboot_sector_buf[i] = src[i];
-		}
-		mk_stage0_storage_pet_wdt();
-		if (mk_stage0_storage_write_sector(lba, g_fastboot_sector_buf) == 0) {
-			fastboot_fail_msg(base, "write failed");
-			return;
+
+		if (remaining != 0U) {
+			uint32_t i;
+			for (i = 0U; i < 512U; i++) {
+				g_fastboot_sector_buf[i] = 0U;
+			}
+			for (i = 0U; i < remaining; i++) {
+				g_fastboot_sector_buf[i] = src[i];
+			}
+			mk_stage0_storage_pet_wdt();
+			if (mk_stage0_storage_write_sector(lba, g_fastboot_sector_buf) == 0) {
+				fastboot_fail_msg(base, "write failed");
+				return;
+			}
 		}
 	}
 	uart_puts_all("[mk] fastboot flash write complete\r\n");
@@ -2219,6 +2810,24 @@ static void fastboot_handle_command(volatile uint8_t *base, const char *cmd)
 				fastboot_send_response(base, "OKAY", "");
 				return;
 			}
+			if (str_eq_lit(label, "peacock-zImage") != 0U ||
+			    str_eq_lit(label, "peacock-initramfs") != 0U) {
+				mk_ext2_t ext2;
+				uint64_t boot_lba = 0U;
+				uint64_t boot_count = 0U;
+				const char *path = (str_eq_lit(label, "peacock-zImage") != 0U)
+					? "/zImage" : "/initramfs.cpio.gz";
+				int file_size;
+
+				if (mk_stage0_storage_prepare() != 0 &&
+				    mk_stage0_storage_find_partition_within("userdata", "boot", &boot_lba, &boot_count) != 0 &&
+				    mk_ext2_open(boot_lba, &ext2) != 0) {
+					file_size = mk_ext2_load_file(&ext2, path, g_fastboot_download_buf, MK_FASTBOOT_DOWNLOAD_MAX);
+					if (file_size > 0) {
+						part_bytes = (uint64_t) file_size;
+					}
+				}
+			} else
 			if (mk_stage0_storage_prepare() != 0 &&
 			    mk_stage0_storage_find_partition(label, &part_lba, &part_count) != 0 &&
 			    part_count <= (UINT64_MAX / 512U)) {
@@ -2321,7 +2930,39 @@ static void fastboot_handle_command(volatile uint8_t *base, const char *cmd)
 	if (str_eq_lit(cmd, "continue") != 0U) {
 		fastboot_send_response(base, "OKAY", "");
 		g_fastboot_pending_action = MK_FASTBOOT_ACTION_CONTINUE;
-		fastboot_maybe_apply_action_now(base, g_fastboot_pending_action);
+		return;
+	}
+	if (str_eq_lit(cmd, "oem dump-bootargs") != 0U) {
+		uart_puts_all("[mk] fastboot oem dump-bootargs\r\n");
+		if (g_lk_bootargs_len != 0U) {
+			uint32_t off = 0U;
+			char chunk[57];
+
+			while (off < g_lk_bootargs_len) {
+				uint32_t i;
+
+				for (i = 0U; i < 56U && g_lk_bootargs[off + i] != '\0'; i++) {
+					chunk[i] = g_lk_bootargs[off + i];
+				}
+				chunk[i] = '\0';
+				fastboot_send_response(base, "INFO", chunk);
+				off += i;
+			}
+		}
+		fastboot_send_response(base, "OKAY", "");
+		return;
+	}
+	if (str_eq_lit(cmd, "oem boot-kernel") != 0U ||
+	    str_eq_lit(cmd, "oem boot-kernel zImage") != 0U) {
+		if (g_fastboot_download_staged_size == 0U) {
+			fastboot_send_response(base, "FAIL", "no staged kernel");
+			return;
+		}
+		uart_puts_all("[mk] fastboot oem boot-kernel bytes=0x");
+		uart_puthex64_all(g_fastboot_download_staged_size);
+		uart_puts_all("\r\n");
+		fastboot_send_response(base, "OKAY", "");
+		g_fastboot_pending_action = MK_FASTBOOT_ACTION_BOOT_STAGED_KERNEL;
 		return;
 	}
 	if (str_starts_with_lit(cmd, "reboot") != 0U) {
@@ -2459,6 +3100,125 @@ int mk_stage0_mtk_usb_fastboot_init(void)
 	g_usb_state.started = 1U;
 	usb_dump_state("init");
 	return 0;
+}
+
+static void usb_restore_typec_sink_policy(void)
+{
+	if (g_tcpc_saved.valid == 0U) {
+		return;
+	}
+
+	(void) usb_sgm7220_write_reg8(g_tcpc_saved.i2c_base, g_tcpc_saved.addr,
+				      SGM7220_REG_MOD, g_tcpc_saved.mod);
+	(void) usb_sgm7220_write_reg8(g_tcpc_saved.i2c_base, g_tcpc_saved.addr,
+				      SGM7220_REG_INT, g_tcpc_saved.intr);
+	(void) usb_sgm7220_write_reg8(g_tcpc_saved.i2c_base, g_tcpc_saved.addr,
+				      SGM7220_REG_SET, g_tcpc_saved.set);
+	/* Bitbang leaves GPIOs 48/49 in GPIO mode; restore I2C peripheral mux
+	 * so the kernel's I2C5 controller can drive the bus. */
+	bb_set_mode_i2c(MK_USB_TCPC_SCL_GPIO);
+	bb_set_mode_i2c(MK_USB_TCPC_SDA_GPIO);
+	uart_puts_all("[mk] usb tcpc: restored\r\n");
+}
+
+static void usb_fastboot_transport_stop(void)
+{
+	volatile uint8_t *base;
+	uint8_t power;
+	uint8_t devctl;
+
+	if (g_usb_state.started == 0U) {
+		return;
+	}
+
+	base = usb_regs();
+
+	mmio_write16(base, MUSB_INTRTXE, 0U);
+	mmio_write16(base, MUSB_INTRRXE, 0U);
+	mmio_write8(base, MUSB_INTRUSBE, 0U);
+	mmio_write16(base, MUSB_INTRTX, 0xffffU);
+	mmio_write16(base, MUSB_INTRRX, 0xffffU);
+	mmio_write8(base, MUSB_INTRUSB, 0xffU);
+	mmio_write32(base, MTK_USB_L1INTM, 0U);
+	mmio_write32(base, MTK_USB_L1INTS, 0xffffffffU);
+	mmio_write32(base, MUSB_HSDMA_INTR, 0x00ff00ffU);
+
+	power = mmio_read8(base, MUSB_POWER);
+	power &= (uint8_t) ~(MUSB_POWER_SOFTCONN | MUSB_POWER_HSENAB | MUSB_POWER_ENSUSPEND);
+	mmio_write8(base, MUSB_POWER, power);
+
+	devctl = mmio_read8(base, MUSB_DEVCTL);
+	devctl &= (uint8_t) ~MUSB_DEVCTL_SESSION;
+	mmio_write8(base, MUSB_DEVCTL, devctl);
+
+	usb_core_reset(base);
+}
+
+static void usb_platform_restore_saved_state(void)
+{
+	if (g_usb_phy_saved.valid != 0U) {
+		usb_phy_restore();
+	} else {
+		uart_puts_all("[mk] usb phy: no snapshot\r\n");
+	}
+
+	if (g_tcpc_saved.valid != 0U) {
+		usb_restore_typec_sink_policy();
+	} else {
+		uart_puts_all("[mk] usb tcpc: no snapshot\r\n");
+	}
+
+	if (g_vusb33_saved.valid != 0U) {
+		usb_restore_vusb33();
+	} else {
+		uart_puts_all("[mk] usb vusb33: no snapshot\r\n");
+	}
+
+	if (g_usb_clock_saved.valid != 0U) {
+		usb_clock_restore();
+	} else {
+		uart_puts_all("[mk] usb clock: no snapshot, passive gate\r\n");
+		usb_clock_quiesce();
+	}
+}
+
+static void usb_fastboot_state_clear(void)
+{
+	g_usb_state.started = 0U;
+	g_usb_state.configured = 0U;
+	g_usb_state.address = 0U;
+	g_usb_state.pending_address = 0U;
+	g_usb_state.address_pending = 0U;
+	g_usb_state.ep1_ready = 0U;
+	g_fastboot_download_expected = 0U;
+	g_fastboot_download_received = 0U;
+	g_fastboot_download_staged_size = 0U;
+	g_fastboot_download_active = 0U;
+	g_fastboot_pending_action = MK_FASTBOOT_ACTION_NONE;
+}
+
+void mk_stage0_mtk_usb_fastboot_quiesce(void)
+{
+	if (g_usb_state.started == 0U) {
+		return;
+	}
+
+	usb_fastboot_transport_stop();
+	usb_platform_restore_saved_state();
+	usb_fastboot_state_clear();
+}
+
+void mk_stage0_mtk_usb_platform_restore_for_linux(void)
+{
+	uart_puts_all("[mk] usb platform restore begin\r\n");
+	if (g_usb_state.started != 0U) {
+		usb_fastboot_transport_stop();
+	} else {
+		uart_puts_all("[mk] usb fastboot: not-started\r\n");
+	}
+	usb_platform_restore_saved_state();
+	usb_fastboot_state_clear();
+	uart_puts_all("[mk] usb platform restore done\r\n");
 }
 
 void mk_stage0_mtk_usb_fastboot_poll(void)

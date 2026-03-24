@@ -804,36 +804,142 @@ static const char s_diag_bootargs[] =
 	"console=ttyS0,921600n1 "
 	"earlycon=uart8250,mmio32,0x11002000,921600n1 "
 	"keep_bootcon "
-	"loglevel=4 "
+	"loglevel=7 "
 	"vmalloc=400M "
 	"page_owner=on "
 	"swiotlb=noforce "
 	"androidboot.hardware=mt6765 "
 	"maxcpus=8 "
 	"loop.max_part=7 "
-	"firmware_class.path=/vendor/firmware "
+	/* firmware_class.path=/vendor/firmware removed — no /vendor/firmware on Peacock */
 	"bootopt=64S3,32N2,64N2 "
 	"buildvariant=user "
 	"disable_uart=0 "
 	"force_uart=1 "
 	"mtk_printk_ctrl.disable_uart=0 "
-	"printk.force_uart=1";
+	"printk.force_uart=1 "
+	"nokaslr";
 
 /*
- * Append specific key=value tokens from the LK bootargs to dst.
- * Only passes through keys critical for hardware detection.
+ * Check if a key= prefix already exists in the bootargs string.
+ * key_start/key_len delimit the key portion (before '=') of a token.
+ * Returns 1 if found, 0 otherwise.
+ */
+static int
+bootargs_has_key(const char *args, const char *key_start, uint32_t key_len)
+{
+	uint32_t i = 0U;
+
+	while (args[i] != '\0') {
+		/* skip leading spaces */
+		while (args[i] == ' ') { i++; }
+		if (args[i] == '\0') { break; }
+		/* compare key at this position */
+		uint32_t j;
+		int match = 1;
+		for (j = 0U; j < key_len; j++) {
+			if (args[i + j] == '\0' || args[i + j] != key_start[j]) {
+				match = 0;
+				break;
+			}
+		}
+		/* key matches if next char is '=' or ' ' or '\0' */
+		if (match && (args[i + key_len] == '=' ||
+			      args[i + key_len] == ' ' ||
+			      args[i + key_len] == '\0')) {
+			return 1;
+		}
+		/* skip to next token */
+		while (args[i] != ' ' && args[i] != '\0') { i++; }
+	}
+	return 0;
+}
+
+/*
+ * Append LK bootargs tokens to dst, skipping any whose key already
+ * exists in the effective string.  This passes through all vendor
+ * params (ramoops, phoenix, androidboot, etc.) without duplicating
+ * params already set by extlinux or s_diag_bootargs.
  */
 static uint32_t
 append_lk_passthrough(char *dst, uint32_t pos, uint32_t dst_max)
 {
-	(void) dst_max;
-	/* Passthrough temporarily disabled to isolate boot crash. */
+	const char *lk = mk_stage0_mtk_usb_get_lk_bootargs();
+	uint32_t li;
+	uint32_t tok_start;
+	uint32_t key_len;
+
+	if (lk == 0 || lk[0] == '\0') {
+		dst[pos] = '\0';
+		return pos;
+	}
+
+	li = 0U;
+	while (lk[li] != '\0') {
+		/* skip spaces */
+		while (lk[li] == ' ') { li++; }
+		if (lk[li] == '\0') { break; }
+
+		tok_start = li;
+
+		/* find key length (up to '=' or end of token) */
+		key_len = 0U;
+		while (lk[li] != ' ' && lk[li] != '\0') {
+			if (lk[li] == '=' && key_len == 0U) {
+				key_len = li - tok_start;
+			}
+			li++;
+		}
+		/* valueless token: key_len is the whole token */
+		if (key_len == 0U) {
+			key_len = li - tok_start;
+		}
+
+		uint32_t tok_len = li - tok_start;
+
+		/* skip if this key is already present */
+		if (bootargs_has_key(dst, lk + tok_start, key_len)) {
+			continue;
+		}
+
+		/* drop keys that are harmful on Peacock */
+		{
+			static const char *const s_drop_keys[] = {
+				"firmware_class.path",
+			};
+			int drop = 0;
+			uint32_t dk;
+			for (dk = 0U; dk < sizeof(s_drop_keys) / sizeof(s_drop_keys[0]); dk++) {
+				const char *k = s_drop_keys[dk];
+				uint32_t kl = 0U;
+				while (k[kl] != '\0') { kl++; }
+				if (kl == key_len) {
+					uint32_t m;
+					int eq = 1;
+					for (m = 0U; m < kl; m++) {
+						if (lk[tok_start + m] != k[m]) { eq = 0; break; }
+					}
+					if (eq) { drop = 1; break; }
+				}
+			}
+			if (drop) { continue; }
+		}
+
+		/* append space + token */
+		if (pos + 1U + tok_len + 1U >= dst_max) { break; }
+		dst[pos++] = ' ';
+		uint32_t ti;
+		for (ti = 0U; ti < tok_len; ti++) {
+			dst[pos++] = lk[tok_start + ti];
+		}
+	}
+
+	dst[pos] = '\0';
 
 	uart_puts_all("[mk] lk passthrough: final pos=0x");
 	uart_puthex64_all((uint64_t) pos);
 	uart_puts_all("\r\n");
 
-	dst[pos] = '\0';
 	return pos;
 }
 
@@ -1251,6 +1357,23 @@ jump_to_kernel(uint64_t entry, uint64_t fdt_pa)
 	uart_puts_all("[mk] handoff: ic iallu done\r\n");
 	uart_puts_all("[mk] handoff: before branch\r\n");
 	handoff_dump_entry_bytes(entry);
+	/*
+	 * SCP reset: hold the co-processor in reset so the kernel's SCP driver
+	 * can reinitialize it cleanly.  MK's delay between LK and kernel causes
+	 * SCP to timeout — the driver then hits NULL IPI handlers and crashes.
+	 * Writing 0 to SCP_SW_RSTN (SCP_CFG + 0x0) holds SCP_A in reset.
+	 * Clear pending host interrupts so the driver starts from a clean slate.
+	 */
+#define SCP_CFG_BASE        0x105C0000U
+#define SCP_SW_RSTN         (SCP_CFG_BASE + 0x0000U)
+#define SCP_A_TO_HOST_REG   (SCP_CFG_BASE + 0x001CU)
+	uart_puts_all("[mk] handoff: scp reset\r\n");
+	mmio_write32(SCP_SW_RSTN, 0U);           /* hold SCP in reset */
+	mmio_write32(SCP_A_TO_HOST_REG, 0xFFFFFFFFU); /* clear pending IRQs */
+#undef SCP_A_TO_HOST_REG
+#undef SCP_SW_RSTN
+#undef SCP_CFG_BASE
+
 	uart_puts_all("[mk] handoff: wdt restore\r\n");
 	mk_stage0_wdt_restore_for_linux();
 	uart_puts_all("[mk] handoff: msdc restore\r\n");

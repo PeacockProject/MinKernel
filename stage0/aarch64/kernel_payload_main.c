@@ -157,6 +157,13 @@ static int g_peacock_boot_found;
 static int g_peacock_root_found;
 static uint8_t g_msdc_multi_write_disable;
 
+/* LK MSDC register snapshot — taken before MK touches eMMC, restored at handoff
+ * so the kernel's msdc driver finds the host in the same state LK left it. */
+static uint32_t g_lk_msdc_cfg;
+static uint32_t g_lk_sdc_cfg;
+static uint32_t g_lk_emmc51_cfg0;
+static int      g_lk_msdc_saved;
+
 static uint8_t serial_char_allowed(char c)
 {
 	if (c >= '0' && c <= '9') {
@@ -461,12 +468,53 @@ static void msdc0_reset_host(void)
 	(void) wait_for_mask_clear(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR, 200000U);
 }
 
+void mk_stage0_msdc_snapshot_lk_state(void)
+{
+	uint64_t base = MTK_MSDC0_BASE;
+
+	g_lk_msdc_cfg   = mmio_read32(base + MSDC_CFG);
+	g_lk_sdc_cfg    = mmio_read32(base + SDC_CFG);
+	g_lk_emmc51_cfg0 = mmio_read32(base + EMMC51_CFG0);
+	g_lk_msdc_saved  = 1;
+
+	uart_puts_all("[mk] msdc snapshot: cfg=0x");
+	uart_puthex64_all((uint64_t) g_lk_msdc_cfg);
+	uart_puts_all(" sdc_cfg=0x");
+	uart_puthex64_all((uint64_t) g_lk_sdc_cfg);
+	uart_puts_all(" emmc51=0x");
+	uart_puthex64_all((uint64_t) g_lk_emmc51_cfg0);
+	uart_puts_all("\r\n");
+}
+
 void mk_stage0_msdc_restore_for_linux(void)
 {
 	uint64_t base = MTK_MSDC0_BASE;
 
 	uart_puts_all("[mk] msdc restore begin\r\n");
 	msdc0_reset_host();
+
+	if (g_lk_msdc_saved) {
+		/*
+		 * Restore the MSDC host registers to the state LK left them.
+		 * The kernel msdc driver resumes from this state; if MK's
+		 * eMMC operations changed clock dividers, bus width, or PIO
+		 * mode the driver fails to reinitialize the card.
+		 */
+		mmio_write32(base + MSDC_CFG,   g_lk_msdc_cfg);
+		mmio_write32(base + SDC_CFG,    g_lk_sdc_cfg);
+		mmio_write32(base + EMMC51_CFG0, g_lk_emmc51_cfg0);
+
+		/* Wait for clock stable after restoring MSDC_CFG. */
+		{
+			uint32_t i;
+			for (i = 0U; i < 200000U; i++) {
+				if ((mmio_read32(base + MSDC_CFG) & MSDC_CFG_CKSTB) != 0U) {
+					break;
+				}
+			}
+		}
+	}
+
 	uart_puts_all("[mk] msdc restore: cfg=0x");
 	uart_puthex64_all((uint64_t) mmio_read32(base + MSDC_CFG));
 	uart_puts_all(" sdc_cfg=0x");
@@ -2384,6 +2432,7 @@ void mk_payload_main(uint64_t fdt_ptr)
 	uart_puts_all("\r\n[mk] payload entry fdt=0x");
 	uart_puthex64_all(fdt_ptr);
 	uart_puts_all("\r\n");
+	mk_stage0_msdc_snapshot_lk_state();
 	mk_stage0_log_reset_watchdog_state("early");
 	uart_puts_all("[mk] rr-mark-pre\r\n");
 	mk_stage0_log_retained_reset_provenance((const void *) (uintptr_t) fdt_ptr);

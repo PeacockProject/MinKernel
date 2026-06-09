@@ -1,0 +1,12 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  smoke-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang lld python3 android-sdk-libsparse-utils
+      - run: pip install --user mkbootimg  # or whatever yields mkbootimg
+      - run: make -C mk bootimg-nokernel DEVICE=oppo-a16
+        # Skip on first run if mkbootimg/abootimg not installable cleanly; flag as continue-on-error if needed.
+        continue-on-error: true

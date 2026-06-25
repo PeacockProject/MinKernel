@@ -295,6 +295,23 @@ if [[ $SET_DTB -eq 0 && -z "$DTB" && -n "$LAYOUT_STOCK_BOOT" && -f "$LAYOUT_STOC
 	fi
 fi
 
+# Build the DTB from a vendored, self-contained DTS (no host paths). The DTS
+# compiles to an FDT, which is wrapped in an Android dt_table image (magic
+# 0xd7b7ab1e — what the MTK bootloader's v2 dtb section expects) via mkdtboimg.
+# Mirrors lk2nd shipping its device trees in-tree.
+LAYOUT_DTB_SOURCE="$(resolve_path "${DEVICE_DTB_SOURCE:-}")"
+if [[ $SET_DTB -eq 0 && -z "$DTB" && -n "$LAYOUT_DTB_SOURCE" && -f "$LAYOUT_DTB_SOURCE" ]]; then
+	command -v dtc >/dev/null 2>&1 || { echo "error: dtc not found (needed to build DTB from DEVICE_DTB_SOURCE)" >&2; exit 1; }
+	command -v mkdtboimg >/dev/null 2>&1 || { echo "error: mkdtboimg not found (needed to wrap the FDT into a dt_table)" >&2; exit 1; }
+	fdt="$tmp/dt.fdt"
+	dtc -I dts -O dtb -o "$fdt" "$LAYOUT_DTB_SOURCE" 2>/dev/null || { echo "error: dtc failed on $LAYOUT_DTB_SOURCE" >&2; exit 1; }
+	out_dtb="${LAYOUT_DTB:-$tmp/built.dtb}"
+	mkdir -p "$(dirname "$out_dtb")"
+	mkdtboimg create "$out_dtb" "$fdt" >/dev/null 2>&1 || { echo "error: mkdtboimg failed wrapping FDT into dt_table" >&2; exit 1; }
+	DTB="$out_dtb"
+	echo "pack-bootimg: built dt_table DTB from DTS source -> $DTB"
+fi
+
 if [[ -n "$DTB" && ! -f "$DTB" ]]; then
 	echo "error: dtb not found: $DTB" >&2
 	exit 1

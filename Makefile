@@ -33,6 +33,9 @@ STAGE0_OBJS := \
 	$(STAGE0_OUT_DIR)/mk_zlib_gzip.o \
 	$(STAGE0_OUT_DIR)/qcom_storage.o \
 	$(STAGE0_OUT_DIR)/qcom_uart.o \
+	$(STAGE0_OUT_DIR)/qcom_fb.o \
+	$(STAGE0_OUT_DIR)/qcom_spmi.o \
+	$(STAGE0_OUT_DIR)/qcom_keys.o \
 	$(STAGE0_OUT_DIR)/qcom_compat.o \
 	$(STAGE0_OUT_DIR)/inflate.o \
 	$(STAGE0_OUT_DIR)/inffast.o \
@@ -139,8 +142,16 @@ $(STAGE0_OUT_DIR)/entry.o: $(STAGE0_DIR)/entry.S | $(STAGE0_OUT_DIR)
 $(STAGE0_OUT_DIR)/stage0.o: $(STAGE0_DIR)/stage0.c | $(STAGE0_OUT_DIR)
 	$(CLANG) -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -std=c11 -Wall -Wextra -Werror -O2 -c $< -o $@
 
+# qcom links against kernel_payload.ld: the image ABL loads must carry the ARM64
+# Linux header and sit at text_offset, which linker.ld (a bare stage0 script)
+# does not arrange.
+ifeq ($(SOC),qcom)
+$(STAGE0_ELF): $(STAGE0_OBJS) $(STAGE0_DIR)/kernel_payload.ld
+	$(LD_LLD) -nostdlib -T $(STAGE0_DIR)/kernel_payload.ld -o $@ $(STAGE0_OBJS)
+else
 $(STAGE0_ELF): $(STAGE0_OBJS) $(STAGE0_DIR)/linker.ld
 	$(LD_LLD) -nostdlib -T $(STAGE0_DIR)/linker.ld -o $@ $(STAGE0_OBJS)
+endif
 
 $(STAGE0_BIN): $(STAGE0_ELF)
 	llvm-objcopy -O binary $< $@

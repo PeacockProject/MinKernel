@@ -22,6 +22,9 @@
 #include "qcom_compat.h"
 #include "qcom_storage.h"
 #include "qcom_uart.h"
+#include "qcom_fb.h"
+#include "qcom_keys.h"
+#include "qcom_spmi.h"
 #include "mk_boot.h"
 #include "mk_fdt.h"
 
@@ -200,6 +203,13 @@ void mk_stage0_main(uint64_t fdt_ptr)
 	uint64_t boot_lba = 0ULL;
 
 	mk_stage0_uart_init();
+
+	/* Clear ABL's splash and post the first band immediately: if you see a
+	 * black screen with one white stripe, entry.S, the stack, BSS and C are
+	 * all working — which a frozen Redmi logo could never tell you. */
+	qcom_fb_init((const void *)(uintptr_t)fdt_ptr);
+	qcom_fb_clear(0x00000000U);
+	uart_puts_all("mk stage0: alive (entry, stack, bss, C ok)\r\n");
 	uart_puts_all("\r\n[mk] stage0 (SM6125/trinket) entered, fdt=0x");
 	uart_puthex64_all(fdt_ptr);
 	uart_puts_all("\r\n");
@@ -212,14 +222,40 @@ void mk_stage0_main(uint64_t fdt_ptr)
 		                          "bootargs"));
 
 	if (!mk_stage0_storage_init()) {
-		uart_puts_all("[mk] emmc unavailable — cannot continue\r\n");
+		uart_puts_all("[mk] emmc: FAILED - controller not responding\r\n");
 		return;
+	}
+	uart_puts_all("emmc: controller ok\r\n");
+	mk_stage0_storage_probe_card();
+
+	/* Key probe, in words rather than colour: which key is held is exactly
+	 * the kind of thing a colour code cannot convey to every reader, and a
+	 * sentence says what a stripe cannot. */
+	if (!qcom_spmi_init()) {
+		uart_puts_all("keys: SPMI ARBITER NOT RESPONDING\r\n");
+	} else {
+		/* Sample all three FIRST: each read may log, and interleaving
+		 * those logs into a half-printed line is how the last run came
+		 * out unreadable. */
+		int up = qcom_key_volup_held();
+		int dn = qcom_key_voldown_held();
+		int pw = qcom_key_power_held();
+		uart_puts_all("keys: spmi ok, held =");
+		if (up) { uart_puts_all(" VOL_UP"); }
+		if (dn) { uart_puts_all(" VOL_DOWN"); }
+		if (pw) { uart_puts_all(" POWER"); }
+		if (!up && !dn && !pw) { uart_puts_all(" none"); }
+		uart_puts_all("\r\n");
 	}
 
 	if (!find_boot_partition(&boot_lba)) {
 		uart_puts_all("[mk] " BOOT_LABEL " not found; is PeacockOS installed?\r\n");
+		/* Yellow, not red: the eMMC read path WORKED, there is simply no
+		 * PeacockOS on this phone yet. Distinguishing these two is the
+		 * whole reason for the bands. */
 		return;
 	}
+
 
 	uart_puts_all("[mk] booting from lba=0x");
 	uart_puthex64_all(boot_lba);

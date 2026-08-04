@@ -1,6 +1,7 @@
 /* qcom_compat.c — see qcom_compat.h. */
 
 #include "qcom_compat.h"
+#include "qcom_fb.h"
 
 /* --- restore hooks -------------------------------------------------------
  * All no-ops, and that is the point: this port reprograms no hardware. It
@@ -45,6 +46,9 @@ void mk_ui_boot_status(const char *msg)
 	uart_puts_all("[mk] ");
 	uart_puts_all(msg);
 	uart_puts_all("\r\n");
+	/* mk_boot.c already calls this at every stage, so painting here gives
+	 * progress reporting through the whole boot for free. */
+	qcom_fb_band(FB_CYAN);
 }
 
 /* --- console -------------------------------------------------------------- */

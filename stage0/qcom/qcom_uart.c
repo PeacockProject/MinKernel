@@ -21,6 +21,7 @@
  */
 
 #include "qcom_uart.h"
+#include "qcom_fb.h"
 
 #include <stdint.h>
 
@@ -59,6 +60,11 @@ void uart_puts_all(const char *s)
 	if (s == 0) {
 		return;
 	}
+	/* Mirror to the screen. On this phone the UART pads are not exposed, so
+	 * the framebuffer is the only channel anyone can actually read — and
+	 * every existing message in mk_boot/mk_ext2/stage0 arrives here for
+	 * free, without touching a single call site. */
+	qcom_fb_puts(s);
 	while (*s != '\0') {
 		uart_putc(*s);
 		s++;

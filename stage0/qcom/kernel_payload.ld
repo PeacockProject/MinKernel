@@ -8,12 +8,6 @@ SECTIONS
 		*(.text.boot)
 	}
 
-	/* Mirror an entry trampoline at Linux text_offset for MTK bootrom/lk quirks. */
-	. = 0x00080000;
-	.text.boot.alias : {
-		*(.text.boot.alias)
-	}
-
 	.text : {
 		*(.text*)
 	}
@@ -26,10 +20,13 @@ SECTIONS
 		*(.data*)
 	}
 
+	__mk_bss_start = .;
 	.bss : {
 		*(.bss*)
 		*(COMMON)
 	}
+	. = ALIGN(8);
+	__mk_bss_end = .;
 
 	. = ALIGN(16);
 	__mk_stack_bottom = .;

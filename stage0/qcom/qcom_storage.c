@@ -43,6 +43,15 @@
 #define SDHCI_INT_ENABLE        0x34
 #define SDHCI_SIGNAL_ENABLE     0x38
 #define SDHCI_CAPABILITIES      0x40
+#define SDHCI_HOST_CONTROL      0x28
+#define SDHCI_POWER_CONTROL     0x29
+#define SDHCI_CLOCK_CONTROL     0x2C
+#define SDHCI_SW_RESET          0x2F
+
+/* SDHCI_CLOCK_CONTROL bits */
+#define CLK_INTERNAL_EN         (1U << 0)
+#define CLK_INTERNAL_STABLE     (1U << 1)
+#define CLK_SD_EN               (1U << 2)
 
 /* PRESENT_STATE bits */
 #define STATE_CMD_INHIBIT       (1U << 0)
@@ -117,6 +126,7 @@ static int wait_int(uint32_t mask)
 int mk_stage0_storage_init(void)
 {
 	uint32_t caps;
+	uint32_t i;
 
 	if (g_storage_ready != 0U) {
 		return 1;
@@ -137,9 +147,54 @@ int mk_stage0_storage_init(void)
 	mmio_w32(SDHC1_BASE + SDHCI_INT_ENABLE, 0xFFFFFFFFU);
 	mmio_w32(SDHC1_BASE + SDHCI_SIGNAL_ENABLE, 0U);
 
+	/* ABL leaves the internal clock enabled and stable but the CARD clock
+	 * GATED (observed: clk=0x3 — bits 0,1 set, bit 2 clear). Commands then
+	 * clock out to nothing and CMD17 never completes, which is exactly the
+	 * failure this hit. Ungate it; everything else ABL configured (bus
+	 * width, timing, the card's own state) is left alone. */
+	{
+		uint32_t clk = mmio_r32(SDHC1_BASE + SDHCI_CLOCK_CONTROL);
+		if ((clk & CLK_INTERNAL_EN) == 0U) {
+			clk |= CLK_INTERNAL_EN;
+			mmio_w32(SDHC1_BASE + SDHCI_CLOCK_CONTROL, clk);
+		}
+		/* Wait for the internal clock to report stable before gating the
+		 * card clock on — enabling it early is undefined per the spec. */
+		for (i = 0U; i < POLL_LIMIT; i++) {
+			if ((mmio_r32(SDHC1_BASE + SDHCI_CLOCK_CONTROL) &
+			     CLK_INTERNAL_STABLE) != 0U) {
+				break;
+			}
+		}
+		clk = mmio_r32(SDHC1_BASE + SDHCI_CLOCK_CONTROL);
+		if ((clk & CLK_SD_EN) == 0U) {
+			uart_puts_all("[mk] emmc: card clock was gated - enabling\r\n");
+			mmio_w32(SDHC1_BASE + SDHCI_CLOCK_CONTROL, clk | CLK_SD_EN);
+		}
+	}
+
 	g_storage_ready = 1U;
 	uart_puts_all("[mk] emmc: using the controller as ABL left it\r\n");
+	mk_stage0_storage_dump("init");
 	return 1;
+}
+
+/* Print the controller state. CMD17 stalling tells us nothing on its own — the
+ * useful question is whether the clock is running and what the card is doing,
+ * and those are three register reads away. */
+void mk_stage0_storage_dump(const char *tag)
+{
+	uart_puts_all("[mk] emmc/");
+	uart_puts_all(tag ? tag : "?");
+	uart_puts_all(" clk=");
+	uart_put_hex64(mmio_r32(SDHC1_BASE + SDHCI_CLOCK_CONTROL) & 0xFFFFU);
+	uart_puts_all(" pstate=");
+	uart_put_hex64(mmio_r32(SDHC1_BASE + SDHCI_PRESENT_STATE));
+	uart_puts_all(" hc=");
+	uart_put_hex64(mmio_r32(SDHC1_BASE + SDHCI_HOST_CONTROL) & 0xFFFFU);
+	uart_puts_all(" int=");
+	uart_put_hex64(mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS));
+	uart_puts_all("\r\n");
 }
 
 int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
@@ -179,6 +234,7 @@ int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
 
 	if (wait_int(INT_CMD_COMPLETE) == 0) {
 		uart_puts_all("[mk] emmc: CMD17 no completion\r\n");
+		mk_stage0_storage_dump("cmd17-fail");
 		return 0;
 	}
 	if (wait_int(INT_BUF_READ_READY) == 0) {
@@ -200,6 +256,48 @@ int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
 	(void)wait_int(INT_XFER_COMPLETE);
 	mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
 	return 1;
+}
+
+/* Send CMD13 (SEND_STATUS) for a candidate RCA and print the card's reply.
+ * CMD17 stalling with a clocked, present card means the card is not in the
+ * transfer state — almost certainly deselected by ABL. R1 bits 12:9 carry the
+ * state (3 = standby, 4 = transfer), so this says both whether the RCA is
+ * right and what the card thinks it is doing. */
+void mk_stage0_storage_probe_card(void)
+{
+	uint32_t rca;
+
+	for (rca = 1U; rca <= 2U; rca++) {
+		uint32_t i;
+		uint32_t st;
+
+		if (wait_clear(SDHC1_BASE + SDHCI_PRESENT_STATE,
+		               STATE_CMD_INHIBIT) == 0) {
+			uart_puts_all("[mk] emmc: probe: cmd inhibited\r\n");
+			return;
+		}
+		mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+		mmio_w32(SDHC1_BASE + SDHCI_ARGUMENT, rca << 16);
+		mmio_w16(SDHC1_BASE + SDHCI_TRANSFER_MODE, 0U);
+		mmio_w16(SDHC1_BASE + SDHCI_COMMAND,
+		         (uint16_t)((13U << 8) | CMD_RESP_LEN_48 |
+		                    CMD_CRC_CHECK | CMD_INDEX_CHECK));
+
+		for (i = 0U; i < POLL_LIMIT; i++) {
+			st = mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS);
+			if ((st & (INT_CMD_COMPLETE | INT_ERROR)) != 0U) {
+				break;
+			}
+		}
+		uart_puts_all("[mk] emmc: CMD13 rca=");
+		uart_put_hex64(rca);
+		uart_puts_all(" int=");
+		uart_put_hex64(st);
+		uart_puts_all(" r1=");
+		uart_put_hex64(mmio_r32(SDHC1_BASE + SDHCI_RESPONSE));
+		uart_puts_all(" (state=bits12:9)\r\n");
+		mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+	}
 }
 
 void mk_stage0_storage_pet_wdt(void)

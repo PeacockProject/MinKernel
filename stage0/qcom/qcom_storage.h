@@ -23,4 +23,10 @@ int mk_stage0_storage_init(void);
  * the pet. */
 void mk_stage0_storage_pet_wdt(void);
 
+/* Print clock/present-state/host-control/interrupt-status. */
+void mk_stage0_storage_dump(const char *tag);
+
+/* Ask the card its state via CMD13; see the .c for why. */
+void mk_stage0_storage_probe_card(void);
+
 #endif /* QCOM_STORAGE_H */

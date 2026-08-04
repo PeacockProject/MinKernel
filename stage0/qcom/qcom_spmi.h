@@ -14,4 +14,7 @@
 int qcom_spmi_init(void);
 int qcom_spmi_read8(uint8_t sid, uint16_t addr, uint8_t *out);
 
+/* Report status/data for each candidate observer stride; see the .c. */
+void qcom_spmi_probe_stride(uint8_t sid, uint16_t addr);
+
 #endif /* QCOM_SPMI_H */

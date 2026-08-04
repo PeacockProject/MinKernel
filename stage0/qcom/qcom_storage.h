@@ -29,4 +29,7 @@ void mk_stage0_storage_dump(const char *tag);
 /* Ask the card its state via CMD13; see the .c for why. */
 void mk_stage0_storage_probe_card(void);
 
+/* Clear a stuck CMD/DAT inhibit after a command that never completed. */
+void mk_stage0_storage_reset_lines(void);
+
 #endif /* QCOM_STORAGE_H */

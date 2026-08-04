@@ -43,7 +43,7 @@ static uint32_t g_band;
 static uint32_t g_col;
 static uint32_t g_row;
 /* 3x scale: 8x16 glyphs are unreadable on a 1080x2340 panel at 1x. */
-#define TEXT_SCALE   3U
+#define TEXT_SCALE   2U
 #define CELL_W       (FONT_W * TEXT_SCALE)
 #define CELL_H       (FONT_H * TEXT_SCALE)
 #define TEXT_FG      0x00FFFFFFU

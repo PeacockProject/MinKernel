@@ -226,7 +226,6 @@ void mk_stage0_main(uint64_t fdt_ptr)
 		return;
 	}
 	uart_puts_all("emmc: controller ok\r\n");
-	mk_stage0_storage_probe_card();
 
 	/* Key probe, in words rather than colour: which key is held is exactly
 	 * the kind of thing a colour code cannot convey to every reader, and a
@@ -240,7 +239,17 @@ void mk_stage0_main(uint64_t fdt_ptr)
 		int up = qcom_key_volup_held();
 		int dn = qcom_key_voldown_held();
 		int pw = qcom_key_power_held();
-		uart_puts_all("keys: spmi ok, held =");
+		{
+			uint8_t rt = 0U;
+			uint8_t gp = 0U;
+			(void)qcom_keys_raw(&rt, &gp);
+			uart_puts_all("keys: RT_STS=");
+			uart_put_hex64(rt);
+			uart_puts_all(" volupGPIO=");
+			uart_put_hex64(gp);
+			uart_puts_all("\r\n");
+		}
+		uart_puts_all("keys: held =");
 		if (up) { uart_puts_all(" VOL_UP"); }
 		if (dn) { uart_puts_all(" VOL_DOWN"); }
 		if (pw) { uart_puts_all(" POWER"); }

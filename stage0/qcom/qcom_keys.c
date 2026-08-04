@@ -19,15 +19,34 @@
 #define PMIC_GPIO_LEVEL_BIT (1U << 0)
 #define VOLUP_PMIC_GPIO     5U
 
-/* The PON status bits are named *_N and are asserted LOW, so a held key reads
- * as a 0 bit. Inverting here keeps the "held" sense in one place. */
+/* CALIBRATION NOTE. The first on-device read gave RT_STS=0x02 with nothing
+ * pressed, while this code reported POWER held — so the "*_N, asserted low"
+ * reading was wrong for this PMIC: these bits are ACTIVE HIGH (1 = pressed),
+ * and 0x02 is simply the idle level of another bit in the register.
+ *
+ * Treating a bit as held only when it is SET also fails safe: an unreachable
+ * PMIC reads 0x00 and reports nothing held, instead of the previous behaviour
+ * where a failed read looked like every button pressed at once. */
 static int pon_bit_held(uint32_t mask)
 {
 	uint8_t sts = 0U;
 	if (!qcom_spmi_read8(PM6125_SID, PON_RT_STS, &sts)) {
 		return 0;
 	}
-	return ((uint32_t)sts & mask) == 0U;
+	return ((uint32_t)sts & mask) != 0U;
+}
+
+/* Raw register values, for calibrating the bit map against real presses. */
+int qcom_keys_raw(uint8_t *pon_rt, uint8_t *volup_gpio)
+{
+	uint8_t a = 0U;
+	uint8_t b = 0U;
+	int ok = qcom_spmi_read8(PM6125_SID, PON_RT_STS, &a);
+	(void)qcom_spmi_read8(PM6125_SID,
+		(uint16_t)(PMIC_GPIO_BASE(VOLUP_PMIC_GPIO) + PMIC_GPIO_STATUS1), &b);
+	if (pon_rt != 0) { *pon_rt = a; }
+	if (volup_gpio != 0) { *volup_gpio = b; }
+	return ok;
 }
 
 int qcom_key_power_held(void)
@@ -48,6 +67,8 @@ int qcom_key_volup_held(void)
 	if (!qcom_spmi_read8(PM6125_SID, reg, &sts)) {
 		return 0;
 	}
-	/* GPIO_ACTIVE_LOW in the DTS: pressed pulls the pin down. */
+	/* GPIO_ACTIVE_LOW in the DTS: pressed pulls the pin down, so held is a
+	 * CLEAR bit here — unlike the PON bits above. Verify against a real
+	 * press before trusting it. */
 	return ((uint32_t)sts & PMIC_GPIO_LEVEL_BIT) == 0U;
 }

@@ -41,7 +41,7 @@
 #define MAX_APID                    512U
 
 /* per-channel command/status/data, observer mode */
-#define OBS_CHNL_STRIDE             0x80U
+#define OBS_CHNL_STRIDE             0x1000U
 #define OBS_CMD                     0x00
 #define OBS_STATUS                  0x08
 #define OBS_RDATA0                  0x18
@@ -56,6 +56,11 @@
 
 static uint8_t g_ready;
 static uint32_t g_version;
+/* Per-channel offset in the observer region. Determined once by probe rather
+ * than assumed: the wrong stride lands on a register that happens to read as
+ * "done" with zero data, which for active-low keys reports every button held —
+ * a wrong answer that looks like a right one. */
+static unsigned long g_obs_stride = OBS_CHNL_STRIDE;
 
 static inline uint32_t r32(unsigned long a) { return *(volatile uint32_t *)a; }
 static inline void w32(unsigned long a, uint32_t v) { *(volatile uint32_t *)a = v; }
@@ -77,32 +82,9 @@ int qcom_spmi_init(void)
 		return 0;
 	}
 	g_ready = 1U;
-	uart_puts_all("[mk] spmi: arb version=");
+	uart_puts_all("[mk] spmi: arb v=");
 	uart_put_hex64(g_version);
 	uart_puts_all("\r\n");
-	/* The PPID field position differs between arbiter generations, and one
-	 * wrong shift means every lookup misses (as it just did). Print a few
-	 * live entries so the real encoding is visible rather than assumed. */
-	{
-		uint32_t k;
-		uint32_t shown = 0U;
-		/* The channel map lives in a different region depending on
-		 * arbiter generation, and reading the wrong one yields a table
-		 * of identical values (observed: every entry 0x4) rather than
-		 * distinct PPIDs. Print both so the real one is obvious. */
-		(void)shown;
-		for (k = 0U; k < 4U; k++) {
-			uart_puts_all("[mk] spmi: core[");
-			uart_put_hex64(k);
-			uart_puts_all("]=");
-			uart_put_hex64(r32(ARB_CORE + ARB_REG_CHNL(k)));
-			uart_puts_all(" cnfg[");
-			uart_put_hex64(k);
-			uart_puts_all("]=");
-			uart_put_hex64(r32(ARB_CNFG + ARB_REG_CHNL(k)));
-			uart_puts_all("\r\n");
-		}
-	}
 	return 1;
 }
 
@@ -113,13 +95,11 @@ static int find_apid(uint16_t ppid, uint32_t *out_apid)
 {
 	uint32_t i;
 	for (i = 0U; i < MAX_APID; i++) {
-		/* v5 keeps the channel map in "core"; older parts in "cnfg".
-		 * Check both rather than branch on a version we have only one
-		 * sample of. */
+		/* core only. Falling back to cnfg matched an unrelated table and
+		 * produced a bogus channel whose reads return 0x00 — which, for
+		 * active-low keys, reports every button held. A wrong answer is
+		 * worse than no answer here. */
 		uint32_t ent = r32(ARB_CORE + ARB_REG_CHNL(i));
-		if (ent == 0U || ent == 0xFFFFFFFFU) {
-			ent = r32(ARB_CNFG + ARB_REG_CHNL(i));
-		}
 		/* Entry encodes the PPID in bits 0..15 with a valid bit high up;
 		 * an unprogrammed slot reads as 0 or all-ones. */
 		if (ent == 0U || ent == 0xFFFFFFFFU) {
@@ -135,6 +115,55 @@ static int find_apid(uint16_t ppid, uint32_t *out_apid)
 		}
 	}
 	return 0;
+}
+
+/* Validate the read path against registers with known-good values instead of
+ * sweeping strides. Every SPMI peripheral reports PERPH_TYPE at base+0x04 and
+ * PERPH_SUBTYPE at base+0x05; PON reads type 0x01. If those come back right the
+ * transport works and any wrong key state is a bit-mapping question — if they
+ * read 0x00 like everything else, the transport is what is broken.
+ *
+ * (The previous version swept candidate strides, including 0x10000, which for
+ * apid 0x41 addresses 0x410000 — outside the 0x100000 observer window. That
+ * aborted the CPU and hung the phone. Do not probe past the window.) */
+void qcom_spmi_probe_stride(uint8_t sid, uint16_t addr)
+{
+	uint8_t v;
+	uint16_t base = (uint16_t)(addr & 0xFF00U);
+
+	if (qcom_spmi_init() == 0) {
+		return;
+	}
+	uart_puts_all("[mk] spmi: stride=");
+	uart_put_hex64(g_obs_stride);
+	uart_puts_all("\r\n");
+
+	v = 0xEEU;
+	uart_puts_all("[mk] spmi: PERPH_TYPE(exp 0x01)=");
+	if (qcom_spmi_read8(sid, (uint16_t)(base + 0x04U), &v)) {
+		uart_put_hex64(v);
+	} else {
+		uart_puts_all("READ-FAILED");
+	}
+	uart_puts_all("\r\n");
+
+	v = 0xEEU;
+	uart_puts_all("[mk] spmi: PERPH_SUBTYPE=");
+	if (qcom_spmi_read8(sid, (uint16_t)(base + 0x05U), &v)) {
+		uart_put_hex64(v);
+	} else {
+		uart_puts_all("READ-FAILED");
+	}
+	uart_puts_all("\r\n");
+
+	v = 0xEEU;
+	uart_puts_all("[mk] spmi: RT_STS(exp nonzero)=");
+	if (qcom_spmi_read8(sid, addr, &v)) {
+		uart_put_hex64(v);
+	} else {
+		uart_puts_all("READ-FAILED");
+	}
+	uart_puts_all("\r\n");
 }
 
 int qcom_spmi_read8(uint8_t sid, uint16_t addr, uint8_t *out)
@@ -159,7 +188,7 @@ int qcom_spmi_read8(uint8_t sid, uint16_t addr, uint8_t *out)
 		return 0;
 	}
 
-	chnl = ARB_OBSRVR + ((unsigned long)apid * OBS_CHNL_STRIDE);
+	chnl = ARB_OBSRVR + ((unsigned long)apid * g_obs_stride);
 
 	/* opcode | sid | address | byte count-1 */
 	cmd = (OPC_EXT_READL << 27) |

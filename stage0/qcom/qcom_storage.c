@@ -95,6 +95,14 @@ static inline void mmio_w16(unsigned long addr, uint16_t v)
 {
 	*(volatile uint16_t *)addr = v;
 }
+static inline uint8_t mmio_r8(unsigned long addr)
+{
+	return *(volatile uint8_t *)addr;
+}
+static inline void mmio_w8(unsigned long addr, uint8_t v)
+{
+	*(volatile uint8_t *)addr = v;
+}
 
 static int wait_clear(unsigned long reg, uint32_t mask)
 {
@@ -175,13 +183,27 @@ int mk_stage0_storage_init(void)
 
 	g_storage_ready = 1U;
 	uart_puts_all("[mk] emmc: using the controller as ABL left it\r\n");
-	mk_stage0_storage_dump("init");
 	return 1;
 }
 
 /* Print the controller state. CMD17 stalling tells us nothing on its own — the
  * useful question is whether the clock is running and what the card is doing,
  * and those are three register reads away. */
+/* Reset just the CMD and DAT lines. A command that never completes leaves
+ * CMD_INHIBIT set forever, so every later command reports "busy" and the real
+ * first failure is buried under noise. */
+void mk_stage0_storage_reset_lines(void)
+{
+	uint32_t i;
+	mmio_w8(SDHC1_BASE + SDHCI_SW_RESET, 0x06U); /* reset CMD | DAT */
+	for (i = 0U; i < POLL_LIMIT; i++) {
+		if ((mmio_r8(SDHC1_BASE + SDHCI_SW_RESET) & 0x06U) == 0U) {
+			break;
+		}
+	}
+	mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+}
+
 void mk_stage0_storage_dump(const char *tag)
 {
 	uart_puts_all("[mk] emmc/");
@@ -234,7 +256,7 @@ int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
 
 	if (wait_int(INT_CMD_COMPLETE) == 0) {
 		uart_puts_all("[mk] emmc: CMD17 no completion\r\n");
-		mk_stage0_storage_dump("cmd17-fail");
+		mk_stage0_storage_reset_lines();
 		return 0;
 	}
 	if (wait_int(INT_BUF_READ_READY) == 0) {
@@ -296,7 +318,7 @@ void mk_stage0_storage_probe_card(void)
 		uart_puts_all(" r1=");
 		uart_put_hex64(mmio_r32(SDHC1_BASE + SDHCI_RESPONSE));
 		uart_puts_all(" (state=bits12:9)\r\n");
-		mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+		mk_stage0_storage_reset_lines();
 	}
 }
 

@@ -46,7 +46,11 @@
  * wrong apid and every read lands on an unrelated peripheral. That is exactly
  * what happened here: PON appeared at apid 0x41 when it is really apid 0x01. */
 #define ARB_REG_CHNL(apid)          (0x0900 + 0x4 * (apid))
-#define MAX_APID                    512U
+/* The APID table lives in "core", which the DTS sizes at 0x1100. With entries
+ * at 0x900 + 4*apid that leaves room for 128 of them, and the kernel bounds its
+ * scan the same way (offset >= core_size -> break). Scanning 512 walked off the
+ * end of the region into whatever follows. */
+#define MAX_APID                    128U
 
 /* Observer channel offset for v5 is 0x10000*EE + 0x80*apid. ginkgo's DTS sets
  * qcom,ee = <0>, so the EE term is zero here — but it is kept explicit because
@@ -58,6 +62,23 @@
 #define OBS_STATUS                  0x08
 #define OBS_RDATA0                  0x18
 
+/* Read/write channels are addressed DIFFERENTLY from observer channels on v5.
+ * From pmic_arb_offset_v5() in drivers/spmi/spmi-pmic-arb.c:
+ *
+ *     PMIC_ARB_CHANNEL_OBS: offset = 0x10000 * ee + 0x80 * apid
+ *     PMIC_ARB_CHANNEL_RW:  offset = 0x10000 * apid
+ *
+ * The RW stride is 0x10000, not the observer's 0x80, and it carries no EE term.
+ * Reusing the observer arithmetic for writes would land on an unrelated
+ * peripheral and write to it — which is a far worse failure than a bad read.
+ * The dts confirms the geometry: "chnls" is 0x2000000 long, exactly 512 apids
+ * at 0x10000 each. */
+#define RW_CHNL_STRIDE              0x10000UL
+#define RW_CMD                      0x00
+#define RW_STATUS                   0x08
+#define RW_WDATA0                   0x10
+
+#define OPC_EXT_WRITEL              0U   /* extended register write, long addr */
 #define OPC_EXT_READL               1U   /* extended register read, long addr */
 #define STATUS_DONE                 (1U << 0)
 #define STATUS_FAILURE              (1U << 1)
@@ -103,6 +124,71 @@ int qcom_spmi_init(void)
 /* Scan the arbiter's PPID table for the channel that owns this peripheral.
  * Linear scan: it runs once per read of a given peripheral, and stage0 reads a
  * couple of registers per boot — not worth caching complexity. */
+/* Ownership table: cnfg + 0x700 + 4*apid, owner in the low 3 bits
+ * (pmic_arb_apid_owner_v2, which v5 also uses). */
+#define ARB_OWNER_REG(apid)         (0x0700UL + (4UL * (apid)))
+#define OWNER_MASK                  0x7U
+
+/* Find the APID for a peripheral, optionally requiring one this EE may WRITE.
+ *
+ * The subtlety that cost hours: on arbiter v5 a single PPID has MORE THAN ONE
+ * APID — one per execution environment — specifically so several EEs can write
+ * the same peripheral. _pmic_arb_read_apid_map() walks every entry and keeps
+ * the one whose owner matches:
+ *
+ *     if (!valid || apidd->write_ee == pmic_arb->ee)
+ *             bus->ppid_to_apid[ppid] = i | PMIC_ARB_APID_VALID;
+ *
+ * Returning the FIRST match instead landed on the EE-1-owned channel for PON,
+ * whose write aborts the bus. That looked exactly like "this EE is not allowed
+ * to write PON" and led to the wrong conclusion that mainline could not do it
+ * either — it can, and does, because it selects the EE-0 alias.
+ *
+ * Reads do not care (the observer channel has no ownership check), so they keep
+ * taking the first match. */
+static int find_apid_ex(uint16_t ppid, uint32_t *out_apid, int need_write)
+{
+	uint32_t i;
+	int have_any = 0;
+	int have_owned = 0;
+	uint32_t first = 0U;
+
+	for (i = 0U; i < MAX_APID; i++) {
+		uint32_t ent = r32(ARB_CORE + ARB_REG_CHNL(i));
+
+		if (ent == 0U || ent == 0xFFFFFFFFU) {
+			continue;
+		}
+		if ((uint16_t)((ent >> 8) & 0xFFFU) != ppid) {
+			continue;
+		}
+		if (have_any == 0) {
+			first = i;
+			have_any = 1;
+		}
+		if (need_write == 0) {
+			*out_apid = i;
+			return 1;
+		}
+		if ((r32(ARB_CNFG + ARB_OWNER_REG(i)) & OWNER_MASK) == ARB_EE) {
+			/* Keep the last EE-owned alias, matching the kernel. */
+			*out_apid = i;
+			have_owned = 1;
+		}
+	}
+
+	if (have_owned) {
+		return 1;
+	}
+	if (have_any) {
+		/* No alias for this EE. Hand back the first so the caller can
+		 * report it rather than silently doing nothing. */
+		*out_apid = first;
+		return need_write ? 0 : 1;
+	}
+	return 0;
+}
+
 static int find_apid(uint16_t ppid, uint32_t *out_apid)
 {
 	uint32_t i;
@@ -222,5 +308,112 @@ int qcom_spmi_read8(uint8_t sid, uint16_t addr, uint8_t *out)
 		}
 	}
 	uart_puts_all("[mk] spmi: read timed out\r\n");
+	return 0;
+}
+
+/* Write path. Deliberately narrow: this exists so the bootloader can leave a
+ * restart reason in the PMIC and reboot into fastboot, which is the difference
+ * between a test cycle costing seconds and costing a ten-second force-off.
+ *
+ * DOES NOT WORK ON A RETAIL ginkgo, kept for reference and for boards where the
+ * EE does own the channel. Tested against PON SOFT_RB_SPARE (0x88F): the CPU
+ * hangs on the channel access itself, before any status poll, so there is no
+ * error to report — the bus aborts.
+ *
+ * The cause is ownership. pmic_arb_offset_v5() rejects a write when
+ * apid_data[apid].write_ee != ee, and TZ/ABL owns the PON channel on a retail
+ * phone. Unlike a denied transaction, an access to an unowned channel does not
+ * set STATUS_DENIED; it wedges, exactly as the 0x410000 observer-stride probe
+ * did. Verify ownership before calling this on a new board. */
+/* Report the APID for a peripheral and which EE owns writes to it.
+ *
+ * From spmi-pmic-arb.c: pmic_arb_apid_owner_v2() reads cnfg + 0x700 + 4*apid,
+ * and SPMI_OWNERSHIP_PERIPH2OWNER() takes the low three bits. pmic_arb_offset_v5()
+ * refuses a write when that owner is not our EE.
+ *
+ * This exists because "the write hung" has two very different causes — a channel
+ * this EE may not write, or a wrong address — and they need opposite fixes.
+ * Mainline drives this exact register (the ginkgo DTS has pon@800 with
+ * mode-bootloader), so if the owner turns out to be EE 0 then the transport here
+ * is what is wrong, not the permissions. */
+void qcom_spmi_dump_owner(uint8_t sid, uint16_t addr)
+{
+	uint32_t apid = 0U;
+	uint16_t ppid;
+	uint32_t own;
+
+	if (qcom_spmi_init() == 0) {
+		return;
+	}
+	ppid = (uint16_t)((((uint16_t)sid & 0xFU) << 8) | (addr >> 8));
+	if (!find_apid(ppid, &apid)) {
+		uart_puts_all("[mk] spmi: owner: no apid\r\n");
+		return;
+	}
+	own = r32(ARB_CNFG + ARB_OWNER_REG(apid));
+
+	{
+		uint32_t wapid = 0U;
+		if (find_apid_ex(ppid, &wapid, 1)) {
+			uart_puts_all("[mk] spmi: writable apid=");
+			uart_put_hex64(wapid);
+			uart_puts_all(" owner=");
+			uart_put_hex64(r32(ARB_CNFG + ARB_OWNER_REG(wapid))
+			               & OWNER_MASK);
+			uart_puts_all("\r\n");
+		} else {
+			uart_puts_all("[mk] spmi: NO writable apid for EE0\r\n");
+		}
+	}
+
+	uart_puts_all("[mk] spmi: apid=");
+	uart_put_hex64(apid);
+	uart_puts_all(" ownreg=");
+	uart_put_hex64(own);
+	uart_puts_all(" write_ee=");
+	uart_put_hex64(own & 0x7U);
+	uart_puts_all(" (ours=0)\r\n");
+}
+
+int qcom_spmi_write8(uint8_t sid, uint16_t addr, uint8_t val)
+{
+	uint32_t apid = 0U;
+	uint16_t ppid;
+	unsigned long chnl;
+	uint32_t status;
+	uint32_t i;
+	uint32_t cmd;
+
+	if (qcom_spmi_init() == 0) {
+		return 0;
+	}
+
+	ppid = (uint16_t)((((uint16_t)sid & 0xFU) << 8) | (addr >> 8));
+	if (!find_apid_ex(ppid, &apid, 1)) {
+		uart_puts_all("[mk] spmi: no writable channel for this EE\r\n");
+		return 0;
+	}
+
+	chnl = ARB_CHNLS + ((unsigned long)apid * RW_CHNL_STRIDE);
+
+	/* Data first, then the command starts the transaction. */
+	w32(chnl + RW_WDATA0, (uint32_t)val);
+	cmd = (OPC_EXT_WRITEL << 27) | ((uint32_t)(addr & 0xFFU) << 4) | 0U;
+	w32(chnl + RW_CMD, cmd);
+
+	for (i = 0U; i < POLL_LIMIT; i++) {
+		status = r32(chnl + RW_STATUS);
+		if ((status & STATUS_DONE) != 0U) {
+			if ((status & (STATUS_FAILURE | STATUS_DENIED |
+			               STATUS_DROPPED)) != 0U) {
+				uart_puts_all("[mk] spmi: write rejected st=");
+				uart_put_hex64(status);
+				uart_puts_all("\r\n");
+				return 0;
+			}
+			return 1;
+		}
+	}
+	uart_puts_all("[mk] spmi: write timed out\r\n");
 	return 0;
 }

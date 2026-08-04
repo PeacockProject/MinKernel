@@ -14,6 +14,16 @@
 int qcom_spmi_init(void);
 int qcom_spmi_read8(uint8_t sid, uint16_t addr, uint8_t *out);
 
+/* Narrow write path, added only so a restart reason can be stashed in the PMIC
+ * before dropping PS_HOLD — ABL reads that to decide whether to come up in
+ * fastboot. Everything else here stays read-only: a bootloader that never
+ * writes to the PMIC cannot brown-out the board. */
+int qcom_spmi_write8(uint8_t sid, uint16_t addr, uint8_t val);
+
+/* Print the APID and owning EE for a peripheral. Decides whether a failed write
+ * is a permission problem or an addressing one. */
+void qcom_spmi_dump_owner(uint8_t sid, uint16_t addr);
+
 /* Report status/data for each candidate observer stride; see the .c. */
 void qcom_spmi_probe_stride(uint8_t sid, uint16_t addr);
 

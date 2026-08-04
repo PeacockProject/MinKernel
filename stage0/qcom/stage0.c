@@ -27,6 +27,7 @@
 #include "qcom_spmi.h"
 #include "mk_boot.h"
 #include "mk_fdt.h"
+#include "qcom_menu.h"
 
 #define BOOT_LABEL      "peacock_boot"
 #define GPT_SIG         "EFI PART"
@@ -196,6 +197,157 @@ static int find_boot_partition(uint64_t *out_lba)
 	return 0;
 }
 
+/* Reset control, taken from trinket.dtsi and drivers/power/reset/msm-poweroff.c
+ * rather than guessed:
+ *
+ *     qcom,msm-imem            reg = <0xc125000 0x1000>
+ *     restart_reason@65c       reg = <0x65c 4>        -> 0x0c12565c
+ *     qcom,pshold  pshold-base reg = <0x440b000 0x4>
+ *
+ * msm_restart_prepare() writes 0x77665500 for "bootloader", then the reset is
+ * simply __raw_writel(0, msm_ps_hold) — dropping PS_HOLD cuts the rail and the
+ * SoC restarts.
+ *
+ * The IMEM word ALONE was tried first and was not enough — this ABL rebooted
+ * normally. The vendor driver also calls qpnp_pon_set_restart_reason(), which
+ * puts the reason in the PMIC where it survives the SoC reset that clears IMEM,
+ * and that is what ABL actually consults on this device. Both are written now;
+ * see reboot_to_fastboot(). */
+#define IMEM_RESTART_REASON   0x0C12565CULL
+#define PSHOLD_BASE           0x0440B000ULL
+#define RESTART_BOOTLOADER    0x77665500U
+
+/* PM6125 PON, same SID/base the key code already uses. SOFT_RB_SPARE survives
+ * the SoC reset that wipes IMEM, which is why ABL trusts it. */
+#define PON_SID               0x0U
+#define PON_SOFT_RB_SPARE     0x088FU
+#define PON_REASON_BOOTLOADER 0x02U
+
+/* Block until POWER is pressed (release first, so the press that got us here
+ * does not count twice). */
+static void wait_power_press(void)
+{
+	int prev;
+
+	while (qcom_key_power_held()) {
+		/* wait for release */
+	}
+	prev = 0;
+	for (;;) {
+		int pw = qcom_key_power_held();
+		if (pw && !prev) {
+			return;
+		}
+		prev = pw;
+	}
+}
+
+/* PSCI SYSTEM_RESET. This is what mainline actually uses on ginkgo: sm6125.dtsi
+ * declares psci { compatible = "arm,psci-1.0"; method = "smc"; } and there is no
+ * qcom,pshold node at all, so psci_sys_reset() is the registered handler. We are
+ * at EL2, so an SMC reaches EL3 firmware directly. */
+#define PSCI_SYSTEM_RESET     0x84000009UL
+
+static void psci_system_reset(void)
+{
+	register uint64_t x0 __asm__("x0") = PSCI_SYSTEM_RESET;
+	register uint64_t x1 __asm__("x1") = 0UL;
+	register uint64_t x2 __asm__("x2") = 0UL;
+	register uint64_t x3 __asm__("x3") = 0UL;
+
+	__asm__ volatile("smc #0"
+	                 : "+r"(x0)
+	                 : "r"(x1), "r"(x2), "r"(x3)
+	                 : "memory");
+}
+
+static void reboot_to_fastboot(void)
+{
+	volatile uint32_t *reason =
+		(volatile uint32_t *)(uintptr_t)IMEM_RESTART_REASON;
+	volatile uint32_t *pshold =
+		(volatile uint32_t *)(uintptr_t)PSHOLD_BASE;
+	uint8_t rb = 0U;
+
+	uart_puts_all("[mk] rebooting to fastboot\r\n");
+
+	/* THE part that matters. ABL decides on fastboot from PON SOFT_RB_SPARE
+	 * alone — mainline writes only this and it works; the IMEM magic below is
+	 * downstream belt-and-braces that this ABL ignores.
+	 *
+	 * GEN2 PON (PM6125 reports subtype 0x04): reason << 1 under mask 0xFE, so
+	 * bootloader = 0x02 << 1 = 0x04. Read-modify-write, because bit 0 is not
+	 * ours to clear. */
+	if (qcom_spmi_read8(PON_SID, PON_SOFT_RB_SPARE, &rb)) {
+		rb = (uint8_t)((rb & 0x01U) |
+		               ((PON_REASON_BOOTLOADER << 1) & 0xFEU));
+		if (qcom_spmi_write8(PON_SID, PON_SOFT_RB_SPARE, rb)) {
+			uart_puts_all("[mk] reboot: pon reason set\r\n");
+		} else {
+			uart_puts_all("[mk] reboot: pon write FAILED\r\n");
+		}
+	} else {
+		uart_puts_all("[mk] reboot: pon read failed\r\n");
+	}
+
+	/* Harmless, and keeps a downstream-style bootloader happy too. */
+	*reason = RESTART_BOOTLOADER;
+	__asm__ volatile("dsb sy" : : : "memory");
+
+	uart_puts_all("[mk] press POWER to finalize reboot\r\n");
+	qcom_fb_puts("\r\n  press POWER to finalize reboot\r\n");
+	wait_power_press();
+
+	/* PSCI first — the path mainline takes. PS_HOLD is the fallback for
+	 * firmware without PSCI, and is known to work here. */
+	uart_puts_all("[mk] reboot: PSCI SYSTEM_RESET\r\n");
+	psci_system_reset();
+
+	uart_puts_all("[mk] reboot: PSCI returned, dropping PS_HOLD\r\n");
+	*pshold = 0U;
+	__asm__ volatile("dsb sy" : : : "memory");
+
+	uart_puts_all("[mk] reboot: no reset happened\r\n");
+	for (;;) { }
+}
+
+/* Plain restart: same PS_HOLD drop, no reason word, so ABL boots normally. */
+static void reboot_normal(void)
+{
+	volatile uint32_t *pshold =
+		(volatile uint32_t *)(uintptr_t)PSHOLD_BASE;
+
+	uart_puts_all("[mk] rebooting\r\n");
+	*pshold = 0U;
+	__asm__ volatile("dsb sy" : : : "memory");
+	for (;;) { }
+}
+
+/* Park on a dead end, but give the power key a job: a phone with no PeacockOS
+ * on it would otherwise sit here until a ten-second force-off, and every test
+ * cycle needs fastboot back anyway. Edge-detected, so a key still held from
+ * getting here does not count as a press. */
+static void wait_power_then_fastboot(void)
+{
+	int prev = qcom_key_power_held();
+
+	/* Printed HERE, not during early boot: the menu clears the screen, so
+	 * anything logged before it is gone by the time there is something to
+	 * read. This is the screen that stays. */
+	qcom_spmi_dump_owner(0x0U, 0x0800U);
+	uart_puts_all("[mk] press POWER to reboot to fastboot\r\n");
+	qcom_fb_puts("\r\n  press POWER to reboot to fastboot\r\n");
+
+	for (;;) {
+		int pw = qcom_key_power_held();
+
+		if (pw && !prev) {
+			reboot_to_fastboot();
+		}
+		prev = pw;
+	}
+}
+
 void mk_stage0_main(uint64_t fdt_ptr);
 
 void mk_stage0_main(uint64_t fdt_ptr)
@@ -272,8 +424,34 @@ void mk_stage0_main(uint64_t fdt_ptr)
 		uart_puts_all("\r\n");
 	}
 
+	/* Both halves exist now — framebuffer out, PMIC keys in — so the
+	 * bootloader can ask instead of guessing. The timeout is in polls rather
+	 * than seconds; see qcom_menu.c for why there is no real clock here. */
+	{
+		menu_action_t act = qcom_menu_run(36U);
+
+		if (act == MENU_RECOVERY) {
+			qcom_fb_clear(0x00000000U);
+			uart_puts_all("[mk] recovery selected (PRP not installed yet)\r\n");
+			wait_power_then_fastboot();
+		}
+		if (act == MENU_REBOOT) {
+			qcom_fb_clear(0x00000000U);
+			reboot_normal();
+		}
+		if (act == MENU_POWEROFF) {
+			/* A real power off needs a PMIC write, and qcom_spmi.c is
+			 * read-only. Offer the honest thing instead of pretending:
+			 * park, and let POWER get back to fastboot. */
+			qcom_fb_clear(0x00000000U);
+			uart_puts_all("[mk] power off needs a PMIC write path — not yet\r\n");
+			wait_power_then_fastboot();
+		}
+	}
+
 	if (!find_boot_partition(&boot_lba)) {
 		uart_puts_all("[mk] " BOOT_LABEL " not found; is PeacockOS installed?\r\n");
+		wait_power_then_fastboot();
 		/* Yellow, not red: the eMMC read path WORKED, there is simply no
 		 * PeacockOS on this phone yet. Distinguishing these two is the
 		 * whole reason for the bands. */

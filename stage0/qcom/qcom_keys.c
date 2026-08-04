@@ -19,7 +19,12 @@
 #define PMIC_GPIO_LEVEL_BIT (1U << 0)
 #define VOLUP_PMIC_GPIO     5U
 
-/* CALIBRATION NOTE. The first on-device read gave RT_STS=0x02 with nothing
+/* DO NOT TRUST THIS YET — qcom_spmi.c is reading the wrong peripheral (its
+ * header explains how we know). The bit map below matches the vendor driver and
+ * is believed correct; it simply cannot be verified until the reads land on the
+ * PON. Confirm PERPH_SUBTYPE reads 0x01..0x05 first.
+ *
+ * CALIBRATION NOTE. The first on-device read gave RT_STS=0x02 with nothing
  * pressed, while this code reported POWER held — so the "*_N, asserted low"
  * reading was wrong for this PMIC: these bits are ACTIVE HIGH (1 = pressed),
  * and 0x02 is simply the idle level of another bit in the register.

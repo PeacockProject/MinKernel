@@ -240,6 +240,21 @@ void mk_stage0_main(uint64_t fdt_ptr)
 		int dn = qcom_key_voldown_held();
 		int pw = qcom_key_power_held();
 		{
+			/* Acceptance test for the SPMI addressing: PON's
+			 * PERPH_SUBTYPE must read 0x01..0x05 (vendor driver
+			 * qpnp-power-on.c). Anything else means we are reading
+			 * the wrong peripheral again and no key state below is
+			 * trustworthy, however plausible it looks. */
+			uint8_t sub = 0U;
+			uart_puts_all("keys: PON_SUBTYPE(want 01-05)=");
+			if (qcom_spmi_read8(0x0U, 0x0805U, &sub)) {
+				uart_put_hex64(sub);
+			} else {
+				uart_puts_all("READ-FAILED");
+			}
+			uart_puts_all("\r\n");
+		}
+		{
 			uint8_t rt = 0U;
 			uint8_t gp = 0U;
 			(void)qcom_keys_raw(&rt, &gp);

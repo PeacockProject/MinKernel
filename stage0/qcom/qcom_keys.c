@@ -19,15 +19,17 @@
 #define PMIC_GPIO_LEVEL_BIT (1U << 0)
 #define VOLUP_PMIC_GPIO     5U
 
-/* DO NOT TRUST THIS YET — qcom_spmi.c is reading the wrong peripheral (its
- * header explains how we know). The bit map below matches the vendor driver and
- * is believed correct; it simply cannot be verified until the reads land on the
- * PON. Confirm PERPH_SUBTYPE reads 0x01..0x05 first.
+/* VERIFIED ON HARDWARE by a paired test — idle vs volume-down held:
+ *     PON_SUBTYPE  0x04   0x04     (0x04 = PON_GEN2_PRIMARY, in range 0x01-0x05)
+ *     RT_STS       0x00   0x02     (bit 1 = RESIN = volume down)
+ *     held         none   VOL_DOWN
  *
  * CALIBRATION NOTE. The first on-device read gave RT_STS=0x02 with nothing
  * pressed, while this code reported POWER held — so the "*_N, asserted low"
- * reading was wrong for this PMIC: these bits are ACTIVE HIGH (1 = pressed),
- * and 0x02 is simply the idle level of another bit in the register.
+ * reading was wrong: these bits are ACTIVE HIGH (1 = pressed), matching the
+ * vendor driver (qpnp-power-on.c: key_status = pon_rt_sts & pon_rt_bit). The
+ * earlier steady 0x02 at idle was not polarity at all — it was a shifted
+ * channel map pointing at an unrelated peripheral.
  *
  * Treating a bit as held only when it is SET also fails safe: an unreachable
  * PMIC reads 0x00 and reports nothing held, instead of the previous behaviour

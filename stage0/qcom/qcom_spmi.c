@@ -21,33 +21,9 @@
  *
  * READ-ONLY. No writes to the PMIC at all — see the header.
  *
- * KNOWN BUG — reads land on the WRONG PERIPHERAL.
- *
- * On device this returns plausible, varied, repeatable data, so the arbiter is
- * responding and the channel lookup finds an apid. But the values are not the
- * PON's: reading pon@800 + 0x05 (PERPH_SUBTYPE) gives 0x09, and the vendor
- * driver (ginkgo-kernel drivers/input/misc/qpnp-power-on.c) defines the only
- * valid subtypes as 0x01..0x05. PERPH_TYPE came back 0x16.
- *
- * That is why key state never made sense in either polarity: RT_STS read a
- * steady 0x02 with nothing pressed, which cannot be reconciled with the vendor
- * driver's mapping (KPDPWR_N = BIT(0), RESIN_N = BIT(1), set = pressed).
- *
- * So the remaining error is in addressing, not polarity. Suspects, in order:
- *   1. The command's address field. This sends (addr & 0xFF) << 4 on the
- *      assumption that the channel already selects the peripheral. If the
- *      hardware instead wants the full 16-bit address, every read lands at the
- *      right offset in the wrong peripheral — which matches the symptom.
- *   2. The observer channel base/stride. 0x1000 was inferred from the window
- *      size rather than confirmed; a wrong base with a valid-looking status
- *      register would read exactly like this.
- *   3. The PPID decode. (ent >> 8) & 0xFFF produced a table that looks correct
- *      (0x004, 0x008, 0x060, 0x070, 0x204, 0x208 — plausible peripherals), but
- *      "looks plausible" is what got us here.
- *
- * Resolve by reading the PMIC-ARB v5 documentation or Linux's
- * drivers/spmi/spmi-pmic-arb.c properly, rather than another guess. Verify with
- * PERPH_SUBTYPE == 0x01..0x05 before trusting any key state again.
+ * VERIFIED ON HARDWARE (Redmi Note 8): PON PERPH_SUBTYPE reads 0x04
+ * (PON_GEN2_PRIMARY), and PON_RT_STS tracks the volume-down key 0x00 -> 0x02.
+
  */
 
 #include "qcom_spmi.h"
@@ -64,12 +40,20 @@
 #define PMIC_ARB_VERSION_V3_MIN     0x30000000U
 #define PMIC_ARB_VERSION_V5_MIN     0x50000000U
 
-/* cnfg: one 32-bit PPID entry per APID */
-#define ARB_REG_CHNL(apid)          (0x0800 + 0x4 * (apid))
+/* Channel map: one 32-bit PPID entry per APID, in the CORE region.
+ * v5 puts it at 0x900; 0x800 is the v2 location. Using the v2 offset shifts the
+ * whole table by 0x100 — i.e. by 64 entries — so lookups "succeed" against the
+ * wrong apid and every read lands on an unrelated peripheral. That is exactly
+ * what happened here: PON appeared at apid 0x41 when it is really apid 0x01. */
+#define ARB_REG_CHNL(apid)          (0x0900 + 0x4 * (apid))
 #define MAX_APID                    512U
 
-/* per-channel command/status/data, observer mode */
-#define OBS_CHNL_STRIDE             0x1000U
+/* Observer channel offset for v5 is 0x10000*EE + 0x80*apid. ginkgo's DTS sets
+ * qcom,ee = <0>, so the EE term is zero here — but it is kept explicit because
+ * a non-zero EE on another board would silently read another execution
+ * environment's channel. */
+#define ARB_EE                      0U
+#define OBS_CHNL_STRIDE             0x80U
 #define OBS_CMD                     0x00
 #define OBS_STATUS                  0x08
 #define OBS_RDATA0                  0x18
@@ -216,13 +200,14 @@ int qcom_spmi_read8(uint8_t sid, uint16_t addr, uint8_t *out)
 		return 0;
 	}
 
-	chnl = ARB_OBSRVR + ((unsigned long)apid * g_obs_stride);
+	chnl = ARB_OBSRVR + (0x10000UL * ARB_EE) +
+	       ((unsigned long)apid * g_obs_stride);
 
 	/* opcode | sid | address | byte count-1 */
-	cmd = (OPC_EXT_READL << 27) |
-	      ((uint32_t)(sid & 0xFU) << 20) |
-	      ((uint32_t)(addr & 0xFFU) << 4) |
-	      0U;
+	/* v5 uses the v2 command format: opcode, register offset, byte count.
+	 * The SID is NOT in the command — the channel already selects the
+	 * peripheral, and setting those bits addresses something else. */
+	cmd = (OPC_EXT_READL << 27) | ((uint32_t)(addr & 0xFFU) << 4) | 0U;
 	w32(chnl + OBS_CMD, cmd);
 
 	for (i = 0U; i < POLL_LIMIT; i++) {

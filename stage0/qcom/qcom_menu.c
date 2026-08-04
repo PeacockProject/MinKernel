@@ -28,6 +28,7 @@
 #include "qcom_fb.h"
 #include "qcom_keys.h"
 #include "qcom_uart.h"
+#include "mk_menu.h"
 
 /* The row-2 letter trail that found the wrong-dtb failure. Cheap, and it has
  * earned its keep more than once tonight — set to 0 for a clean menu. */
@@ -57,11 +58,14 @@ static const char HEXD[16] = {
 	'8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
 };
 
-static const char *const MENU_TEXT[MENU_COUNT] = {
-	" Boot PeacockOS      ",
-	" Recovery (PRP)      ",
-	" Reboot              ",
-	" Power off           ",
+/* 2D array, not an array of pointers — see the note on MK_MENU_LABEL_MAX in
+ * mk_menu.h. A pointer table here needs relocations this image never gets, and
+ * the symptom is silent: the rows simply draw nothing. */
+static const char MENU_TEXT[MENU_COUNT][MK_MENU_LABEL_MAX] = {
+	"BOOT PEACOCKOS",
+	"RECOVERY (PRP)",
+	"REBOOT",
+	"POWER OFF",
 };
 
 static __attribute__((noinline)) void put_hex8(char *dst, uint8_t v)
@@ -130,31 +134,34 @@ static __attribute__((noinline)) void mark(uint32_t slot, char c)
 	qcom_fb_puts_at(slot + 2U, 2U, m, COL_FG, COL_BG);
 }
 
-static void draw_menu(uint32_t sel, uint32_t left, int counting)
+/* Draw via the SHARED renderer in stage0/common/mk_menu.c — the same code the
+ * MediaTek port uses. An earlier version of this file reimplemented the card in
+ * terms of local fill/text helpers, which looked right but meant two renderers
+ * to keep in step; the first change to either would have diverged them. The SoC
+ * layer's only job is to say where the framebuffer is. */
+/* full != 0 repaints the whole card; otherwise only the footer strip.
+ * The countdown ticks while nothing else changes, and repainting the card for
+ * one digit is tens of thousands of uncached pixel writes -- visible as the
+ * menu redrawing itself every tick. */
+static void draw_menu(uint32_t sel, uint32_t left, int counting, int full)
 {
-	uint32_t i;
+	mk_menu_surface_t surf;
+	mk_menu_model_t model;
 
-	qcom_fb_puts_at(0U, ROW_TITLE, "  PeacockOS bootloader  ", COL_SEL_BG, COL_BG);
-	qcom_fb_puts_at(0U, ROW_SUB, "  ginkgo / SM6125       ", COL_DIM, COL_BG);
+	qcom_fb_surface(&surf.fb, &surf.stride, &surf.width, &surf.height);
 
-	for (i = 0U; i < (uint32_t)MENU_COUNT; i++) {
-		if (i == sel) {
-			qcom_fb_puts_at(0U, ROW_FIRST + i, MENU_TEXT[i],
-			                COL_SEL_FG, COL_SEL_BG);
-		} else {
-			qcom_fb_puts_at(0U, ROW_FIRST + i, MENU_TEXT[i],
-			                COL_FG, COL_BG);
-		}
-	}
+	model.title = "PeacockOS bootloader";
+	model.items = MENU_TEXT;
+	model.item_count = (uint32_t)MENU_COUNT;
+	model.selected = sel;
+	model.help = "DOWN NEXT  UP PREV  PWR SELECT";
+	model.secs_left = left;
+	model.counting = (uint8_t)(counting != 0);
 
-	if (counting) {
-		char buf[32];
-		copy_lbl(buf, "  booting in _          ", sizeof(buf));
-		buf[13] = (char)('0' + (char)(left % 10U));
-		qcom_fb_puts_at(0U, ROW_HINT, buf, COL_DIM, COL_BG);
+	if (full) {
+		mk_menu_render(&surf, &model);
 	} else {
-		qcom_fb_puts_at(0U, ROW_HINT, "  vol=move power=select ",
-		                COL_DIM, COL_BG);
+		mk_menu_render_footer(&surf, &model);
 	}
 }
 
@@ -189,13 +196,21 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 
 	qcom_fb_clear(COL_BG);
 	MARK(0U, 'A');
+	{
+		/* Logo once, not per frame: ~930k uncached pixel writes. */
+		mk_menu_surface_t bg;
+		qcom_fb_surface(&bg.fb, &bg.stride, &bg.width, &bg.height);
+		mk_menu_draw_background(&bg);
+		qcom_fb_flush();
+	}
 	draw_diag(iter, rt, gp, sel, MENU_TRACE);
-	draw_menu(sel, 9U, counting);
+	draw_menu(sel, 9U, counting, 1);
 	MARK(6U, 'G');
 
 	for (;;) {
 		uint32_t p;
 		int redraw = 0;
+		int tick_only = 0;
 
 		/* Poll far more often than we repaint — see the note at the top. */
 		for (p = 0U; p < POLLS_PER_FRAME; p++) {
@@ -245,16 +260,22 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 				uart_puts_all("[mk] menu: timeout, default\r\n");
 				return MENU_BOOT_PEACOCK;
 			}
-			redraw = 1;
+			tick_only = 1;
 		}
 
 		draw_diag(iter, rt, gp, sel, 0);
+		/* The digit is the remaining ticks scaled onto 9..0, so the
+		 * countdown reads the same however the poll rate is tuned — a
+		 * tick is not a second and never was.
+		 *
+		 * A moved selection changes the rows and needs the whole card; a
+		 * tick changes one digit and only needs the footer strip. */
 		if (redraw) {
-			/* Scale whatever the tick count is onto a single 9..0 digit,
-			 * so the countdown reads the same however the poll rate is
-			 * tuned. The tick itself is not a second and never was. */
 			draw_menu(sel, ((timeout_ticks - ticks) * 9U) / timeout_ticks,
-			          counting);
+			          counting, 1);
+		} else if (tick_only) {
+			draw_menu(sel, ((timeout_ticks - ticks) * 9U) / timeout_ticks,
+			          counting, 0);
 		}
 	}
 }

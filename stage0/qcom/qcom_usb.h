@@ -1,0 +1,40 @@
+#ifndef QCOM_USB_H
+#define QCOM_USB_H
+
+#include <stdint.h>
+
+/* USB/dwc3 support, on the way to a fastboot implementation.
+ *
+ * qcom_usb_probe() is READ-ONLY. It answers the question that decides how much
+ * work fastboot actually is: did ABL leave the USB island clocked and the PHY
+ * up? ABL runs its own fastboot, so it might have. If it did, we skip writing a
+ * clock-controller driver entirely and go straight to the gadget side.
+ *
+ * Returns 1 if a dwc3 core responded with a valid Synopsys ID. */
+int qcom_usb_probe(void);
+
+/* Soft-reset the core, select device mode, install an event buffer and set
+ * RUN_STOP (which asserts the D+ pull-up). Returns 1 if the core started. */
+/* Bring up the QUSB2 PHY (sm6115 tuning table). Returns 1 if the PLL locked. */
+int qcom_usb_phy_init(void);
+
+/* QSCRATCH wrapper: UTMI-as-pipe-clock, and the VBUS/session-valid override
+ * without which the core never believes a host is attached. */
+void qcom_usb_qscratch_init(void);
+
+int qcom_usb_start_device(void);
+
+/* Drain posted controller events, printing each. A non-zero return with a cable
+ * connected proves power, clocks, core init and the event buffer are all right
+ * — everything short of the gadget logic. */
+uint32_t qcom_usb_poll_events(void);
+
+/* Current DSTS link state (4 = DISCONNECTED, 14 = RESET, 0 = ON). */
+uint32_t qcom_usb_link_state(void);
+
+/* EP0: configure the control endpoint and arm a SETUP receive. */
+void qcom_usb_ep0_init(void);
+/* Dispatch one raw controller event word. */
+void qcom_usb_handle_event(uint32_t evt);
+
+#endif /* QCOM_USB_H */

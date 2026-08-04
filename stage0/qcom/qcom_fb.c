@@ -181,6 +181,98 @@ void qcom_fb_flush(void)
 	fb_flush_range(0U, g_height);
 }
 
+void qcom_fb_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                       uint32_t rgb)
+{
+	uint32_t yy;
+	uint32_t xx;
+
+	if (g_fb == 0) {
+		return;
+	}
+	if (x >= g_width || y >= g_height) {
+		return;
+	}
+	if ((x + w) > g_width) {
+		w = g_width - x;
+	}
+	if ((y + h) > g_height) {
+		h = g_height - y;
+	}
+
+	for (yy = y; yy < (y + h); yy++) {
+		volatile uint32_t *row = g_fb + ((uint64_t)yy * g_stride_px);
+		for (xx = x; xx < (x + w); xx++) {
+			row[xx] = rgb;
+		}
+	}
+	fb_flush_range(y, y + h);
+}
+
+/* Glyph drawn at pixel coordinates with a TRANSPARENT background: only lit
+ * pixels are written. The cell-based qcom_fb_puts_at() paints its background
+ * for every pixel, which would erase the row highlight it is supposed to sit
+ * on top of. */
+static void fb_glyph_px(uint32_t px, uint32_t py, uint32_t scale, uint32_t fg,
+                        char c)
+{
+	const uint8_t *g;
+	uint32_t row;
+	uint32_t bit;
+	uint32_t sy;
+	uint32_t sx;
+
+	if (g_fb == 0) {
+		return;
+	}
+	if ((unsigned char)c < FONT_FIRST || (unsigned char)c > FONT_LAST) {
+		c = '?';
+	}
+	g = g_font8x16[(unsigned char)c - FONT_FIRST];
+
+	for (row = 0U; row < FONT_H; row++) {
+		uint8_t bits = g[row];
+		for (bit = 0U; bit < FONT_W; bit++) {
+			if (((bits >> (7U - bit)) & 1U) == 0U) {
+				continue;
+			}
+			for (sy = 0U; sy < scale; sy++) {
+				uint32_t y = py + (row * scale) + sy;
+				volatile uint32_t *r;
+				if (y >= g_height) {
+					return;
+				}
+				r = g_fb + ((uint64_t)y * g_stride_px);
+				for (sx = 0U; sx < scale; sx++) {
+					uint32_t x = px + (bit * scale) + sx;
+					if (x < g_width) {
+						r[x] = fg;
+					}
+				}
+			}
+		}
+	}
+}
+
+void qcom_fb_text_px(uint32_t px, uint32_t py, uint32_t scale, uint32_t fg,
+                     const char *s)
+{
+	uint32_t x = px;
+
+	if (g_fb == 0 || s == 0 || scale == 0U) {
+		return;
+	}
+	while (*s != '\0') {
+		if ((x + (FONT_W * scale)) > g_width) {
+			break;
+		}
+		fb_glyph_px(x, py, scale, fg, *s);
+		x += FONT_W * scale;
+		s++;
+	}
+	fb_flush_range(py, py + (FONT_H * scale));
+}
+
 /* SCTLR of the current EL, so the cache question is answered by the hardware
  * instead of by assumption. Bit 0 = M (MMU), bit 2 = C (D-cache), bit 12 = I. */
 uint32_t qcom_sctlr(void)
@@ -270,8 +362,23 @@ void qcom_fb_putc(char c)
 	g_col++;
 }
 
+/* When set, framebuffer mirroring is suppressed. Printing costs a dc civac
+ * over the whole 10 MB buffer — ~158k cache ops, tens of milliseconds — and USB
+ * control transfers have millisecond deadlines (SET_ADDRESS status must land
+ * within 50 ms). Logging inside the event path blows every one of them, which
+ * makes the host give up and reset, which looks like a driver bug. */
+static uint8_t g_fb_quiet;
+
+void qcom_fb_set_quiet(int quiet)
+{
+	g_fb_quiet = (uint8_t)(quiet != 0);
+}
+
 void qcom_fb_puts(const char *s)
 {
+	if (g_fb_quiet != 0U) {
+		return;
+	}
 	if (s == 0) {
 		return;
 	}
@@ -312,6 +419,18 @@ void qcom_fb_puts_at(uint32_t col, uint32_t row, const char *s,
 	fb_flush_range(TEXT_TOP_PAD + (row * CELL_H),
 	               TEXT_TOP_PAD + ((row + 1U) * CELL_H));
 }
+
+void qcom_fb_surface(volatile uint8_t **fb, uint32_t *stride,
+                     uint32_t *w, uint32_t *h)
+{
+	if (fb != 0)     { *fb = (volatile uint8_t *)g_fb; }
+	if (stride != 0) { *stride = g_stride_px * 4U; }
+	if (w != 0)      { *w = g_width; }
+	if (h != 0)      { *h = g_height; }
+}
+
+uint32_t qcom_fb_width(void)  { return g_width; }
+uint32_t qcom_fb_height(void) { return g_height; }
 
 uint32_t qcom_fb_rows(void)
 {

@@ -6,7 +6,10 @@
 #include "mk_pmic.h"
 #include "mtk_usb.h"
 #include "mtk_gpio.h"
-#include "peacock_logo_asset.h"
+#include "mk_menu.h"
+
+static void mk_ui_surface(volatile uint8_t *fb, uint32_t stride, uint32_t fb_w,
+                          uint32_t fb_h, mk_menu_surface_t *out);
 #include "mk_ui.h"
 
 /* Timer functions from kernel_payload_main.c */
@@ -470,149 +473,38 @@ static void menu_fill_rect32(volatile uint8_t *fb, uint32_t stride,
 			     uint32_t fb_w, uint32_t fb_h,
 			     uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb)
 {
-	uint32_t iy;
-	uint32_t ix;
-	uint32_t x_end;
-	uint32_t y_end;
+	mk_menu_surface_t s;
 
-	if (fb == 0 || w == 0U || h == 0U || x >= fb_w || y >= fb_h) {
-		return;
-	}
-
-	x_end = x + w;
-	y_end = y + h;
-	if (x_end > fb_w) {
-		x_end = fb_w;
-	}
-	if (y_end > fb_h) {
-		y_end = fb_h;
-	}
-
-	for (iy = y; iy < y_end; iy++) {
-		volatile uint32_t *line = (volatile uint32_t *) (fb + ((uint64_t) iy * stride));
-		for (ix = x; ix < x_end; ix++) {
-			line[ix] = argb;
-		}
-	}
+	mk_ui_surface(fb, stride, fb_w, fb_h, &s);
+	mk_menu_fill_rect(&s, x, y, w, h, argb);
 }
 
-static uint8_t menu_glyph_row_5x7(char c, uint32_t row)
+/* The 5x7 font, the rectangle fill and the text blitter all live in
+ * stage0/common/mk_menu.c now, shared with the Qualcomm port. These wrappers
+ * keep this file's 25 existing call sites working while there is exactly ONE
+ * implementation underneath.
+ *
+ * They were duplicated before, and the copies drifted the moment either side
+ * was touched — different accent colour, different scaling, a countdown drawn
+ * in one and not the other. Two implementations of the same screen is the bug;
+ * a wrapper is cheap. */
+static void mk_ui_surface(volatile uint8_t *fb, uint32_t stride, uint32_t fb_w,
+                          uint32_t fb_h, mk_menu_surface_t *out)
 {
-	static const uint8_t font5x7[128][7] = {
-		['A'] = {0x0eU, 0x11U, 0x11U, 0x1fU, 0x11U, 0x11U, 0x11U},
-		['B'] = {0x1eU, 0x11U, 0x11U, 0x1eU, 0x11U, 0x11U, 0x1eU},
-		['C'] = {0x0eU, 0x11U, 0x10U, 0x10U, 0x10U, 0x11U, 0x0eU},
-		['D'] = {0x1eU, 0x11U, 0x11U, 0x11U, 0x11U, 0x11U, 0x1eU},
-		['E'] = {0x1fU, 0x10U, 0x10U, 0x1eU, 0x10U, 0x10U, 0x1fU},
-		['F'] = {0x1fU, 0x10U, 0x10U, 0x1eU, 0x10U, 0x10U, 0x10U},
-		['G'] = {0x0fU, 0x10U, 0x10U, 0x13U, 0x11U, 0x11U, 0x0fU},
-		['H'] = {0x11U, 0x11U, 0x11U, 0x1fU, 0x11U, 0x11U, 0x11U},
-		['I'] = {0x1fU, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U, 0x1fU},
-		['J'] = {0x01U, 0x01U, 0x01U, 0x01U, 0x11U, 0x11U, 0x0eU},
-		['K'] = {0x11U, 0x12U, 0x14U, 0x18U, 0x14U, 0x12U, 0x11U},
-		['L'] = {0x10U, 0x10U, 0x10U, 0x10U, 0x10U, 0x10U, 0x1fU},
-		['M'] = {0x11U, 0x1bU, 0x15U, 0x15U, 0x11U, 0x11U, 0x11U},
-		['N'] = {0x11U, 0x11U, 0x19U, 0x15U, 0x13U, 0x11U, 0x11U},
-		['O'] = {0x0eU, 0x11U, 0x11U, 0x11U, 0x11U, 0x11U, 0x0eU},
-		['P'] = {0x1eU, 0x11U, 0x11U, 0x1eU, 0x10U, 0x10U, 0x10U},
-		['Q'] = {0x0eU, 0x11U, 0x11U, 0x11U, 0x15U, 0x12U, 0x0dU},
-		['R'] = {0x1eU, 0x11U, 0x11U, 0x1eU, 0x14U, 0x12U, 0x11U},
-		['S'] = {0x0fU, 0x10U, 0x10U, 0x0eU, 0x01U, 0x01U, 0x1eU},
-		['T'] = {0x1fU, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U},
-		['U'] = {0x11U, 0x11U, 0x11U, 0x11U, 0x11U, 0x11U, 0x0eU},
-		['V'] = {0x11U, 0x11U, 0x11U, 0x11U, 0x11U, 0x0aU, 0x04U},
-		['W'] = {0x11U, 0x11U, 0x11U, 0x15U, 0x15U, 0x15U, 0x0aU},
-		['X'] = {0x11U, 0x11U, 0x0aU, 0x04U, 0x0aU, 0x11U, 0x11U},
-		['Y'] = {0x11U, 0x11U, 0x0aU, 0x04U, 0x04U, 0x04U, 0x04U},
-		['Z'] = {0x1fU, 0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x1fU},
-		['0'] = {0x0eU, 0x11U, 0x13U, 0x15U, 0x19U, 0x11U, 0x0eU},
-		['1'] = {0x04U, 0x0cU, 0x04U, 0x04U, 0x04U, 0x04U, 0x0eU},
-		['2'] = {0x0eU, 0x11U, 0x01U, 0x02U, 0x04U, 0x08U, 0x1fU},
-		['3'] = {0x1eU, 0x01U, 0x01U, 0x0eU, 0x01U, 0x01U, 0x1eU},
-		['4'] = {0x02U, 0x06U, 0x0aU, 0x12U, 0x1fU, 0x02U, 0x02U},
-		['5'] = {0x1fU, 0x10U, 0x10U, 0x1eU, 0x01U, 0x01U, 0x1eU},
-		['6'] = {0x0eU, 0x10U, 0x10U, 0x1eU, 0x11U, 0x11U, 0x0eU},
-		['7'] = {0x1fU, 0x01U, 0x02U, 0x04U, 0x08U, 0x08U, 0x08U},
-		['8'] = {0x0eU, 0x11U, 0x11U, 0x0eU, 0x11U, 0x11U, 0x0eU},
-		['9'] = {0x0eU, 0x11U, 0x11U, 0x0fU, 0x01U, 0x01U, 0x0eU},
-		['-'] = {0x00U, 0x00U, 0x00U, 0x0eU, 0x00U, 0x00U, 0x00U},
-		[':'] = {0x00U, 0x04U, 0x00U, 0x00U, 0x04U, 0x00U, 0x00U},
-		['>'] = {0x00U, 0x10U, 0x08U, 0x04U, 0x08U, 0x10U, 0x00U},
-	};
-	uint8_t uc = (uint8_t) c;
-
-	if (row >= 7U) {
-		return 0U;
-	}
-	if (uc >= 'a' && uc <= 'z') {
-		uc = (uint8_t) (uc - 'a' + 'A');
-	}
-	if (uc >= 128U) {
-		return 0U;
-	}
-	return font5x7[uc][row];
+	out->fb = fb;
+	out->stride = stride;
+	out->width = fb_w;
+	out->height = fb_h;
 }
 
 static void menu_draw_text_5x7(volatile uint8_t *fb, uint32_t stride,
 			       uint32_t fb_w, uint32_t fb_h, uint32_t x, uint32_t y,
 			       uint32_t scale, uint32_t argb, const char *text)
 {
-	uint32_t i;
-	uint32_t row;
-	uint32_t col;
-	uint32_t sx;
-	uint32_t sy;
-	uint64_t write_count = 0U;
-	char first = '\0';
-	uint8_t first_bits = 0U;
-	uint8_t first_logged = 0U;
+	mk_menu_surface_t s;
 
-	if (fb == 0 || text == 0 || scale == 0U) {
-		return;
-	}
-
-	for (i = 0; text[i] != '\0'; i++) {
-		uint32_t char_x = x + i * (6U * scale);
-		char c = text[i];
-		if (c >= 'a' && c <= 'z') {
-			c = (char) (c - 'a' + 'A');
-		}
-		for (row = 0; row < 7U; row++) {
-			uint8_t bits = menu_glyph_row_5x7(c, row);
-			if (first_logged == 0U && c != ' ' && row == 0U) {
-				first = c;
-				first_bits = bits;
-				first_logged = 1U;
-			}
-			for (col = 0; col < 5U; col++) {
-				if ((bits & (1U << (4U - col))) == 0U) {
-					continue;
-				}
-				for (sy = 0; sy < scale; sy++) {
-					uint32_t py = y + row * scale + sy;
-					volatile uint32_t *line;
-					if (py >= fb_h) {
-						continue;
-					}
-					line = (volatile uint32_t *) (fb + ((uint64_t) py * stride));
-					for (sx = 0; sx < scale; sx++) {
-						uint32_t px = char_x + col * scale + sx;
-						if (px < fb_w) {
-							line[px] = argb;
-							write_count++;
-						}
-					}
-				}
-			}
-		}
-	}
-	uart_puts_all("[mk] menu text dbg first=0x");
-	uart_puthex64_all((uint64_t) (uint8_t) first);
-	uart_puts_all(" bits0=0x");
-	uart_puthex64_all(first_bits);
-	uart_puts_all(" writes=0x");
-	uart_puthex64_all(write_count);
-	uart_puts_all("\r\n");
+	mk_ui_surface(fb, stride, fb_w, fb_h, &s);
+	mk_menu_text(&s, x, y, scale, argb, text);
 }
 
 static void menu_draw_dbg_step(const char *tag)
@@ -621,35 +513,6 @@ static void menu_draw_dbg_step(const char *tag)
 	uart_puts_all(tag);
 	uart_puts_all("\r\n");
 	delay_ms_calibrated(3U);
-}
-
-static uint32_t menu_u32_to_dec(char *dst, uint32_t cap, uint32_t value)
-{
-	char tmp[16];
-	uint32_t n = 0U;
-	uint32_t i;
-
-	if (dst == 0 || cap < 2U) {
-		return 0U;
-	}
-	if (value == 0U) {
-		dst[0] = '0';
-		dst[1] = '\0';
-		return 1U;
-	}
-
-	while (value != 0U && n < (uint32_t) sizeof(tmp)) {
-		tmp[n++] = (char) ('0' + (value % 10U));
-		value /= 10U;
-	}
-	if (n + 1U > cap) {
-		n = cap - 1U;
-	}
-	for (i = 0; i < n; i++) {
-		dst[i] = tmp[n - 1U - i];
-	}
-	dst[n] = '\0';
-	return n;
 }
 
 /* ------------------------------------------------------------------ */
@@ -729,19 +592,16 @@ void render_fastboot_menu_overlay(const simplefb_info_t *info,
 	uint32_t w = 0U;
 	uint32_t h = 0U;
 	uint32_t stride = 0U;
+	/* Card geometry and colours are NOT here any more: they belong to the
+	 * shared renderer in stage0/common/mk_menu.c, which both this port and
+	 * the Qualcomm one draw with. Keeping a private copy is what let the two
+	 * screens drift apart. Only the values this file genuinely owns — where
+	 * the framebuffer is, and the second page — remain. */
 	uint32_t x0 = 20U;
 	uint32_t y0 = 0U;
 	uint32_t box_w = 680U;
 	uint32_t box_h = (continue_available != 0U) ? 304U : 250U;
-	uint32_t bg = 0xf0181818U;
-	uint32_t accent = 0xff2e8b57U;
-	uint32_t row_sel = 0xff2e8b57U;
-	uint32_t row_unsel = 0xff303030U;
-	uint32_t fg = 0xffffffffU;
-	uint32_t fg_sel = 0xff081808U;
 	uint32_t item_count = fastboot_menu_item_count(continue_available);
-	uint32_t row_y[3] = {44U, 98U, 152U};
-	uint32_t help_y = (continue_available != 0U) ? 220U : 166U;
 	uint64_t ovl_addr = 0U;
 	uint64_t ovl0_l0_addr = 0U;
 	uint64_t ovl0_l3_addr = 0U;
@@ -752,16 +612,10 @@ void render_fastboot_menu_overlay(const simplefb_info_t *info,
 	uint64_t ovl02_src = 0U;
 	uint64_t fb_base = 0U;
 	uint64_t fb_limit = 0U;
-	uint64_t sample_before = 0U;
-	uint64_t sample_after = 0U;
 	uint64_t page_bytes = 0U;
 	uint64_t flush_len;
 	uintptr_t flush_start;
-	char secs_buf[16];
-	char countdown[40];
 	const char *help_text = "DOWN NEXT  UP PREV  PWR SELECT";
-	uint32_t secs_len;
-	uint32_t i;
 
 	if (menu_resolve_fb(info, fallback_width, fallback_height, fallback_align, &fb, &w, &h, &stride) == 0U) {
 		uart_puts_all("[mk] menu draw skip: fb unresolved\r\n");
@@ -876,54 +730,44 @@ void render_fastboot_menu_overlay(const simplefb_info_t *info,
 	flush_start = (uintptr_t) (fb + (uint64_t) y0 * stride);
 	flush_len = (uint64_t) box_h * stride;
 
-	menu_draw_dbg_step("p0-fill-bg");
-	menu_fill_rect32(fb, stride, w, h, x0, y0, box_w, box_h, bg);
-	menu_draw_dbg_step("p0-fill-header");
-	menu_fill_rect32(fb, stride, w, h, x0 + 4U, y0 + 4U, box_w - 8U, 26U, accent);
-	for (i = 0U; i < item_count; i++) {
-		uart_puts_all("[mk] menu draw row fill idx=0x");
-		uart_puthex64_all(i);
-		uart_puts_all("\r\n");
-		menu_fill_rect32(fb, stride, w, h, x0 + 12U, y0 + row_y[i], box_w - 24U, 48U,
-				(menu_index == i) ? row_sel : row_unsel);
-	}
-	menu_draw_dbg_step("p0-text-title");
-	sample_before = ((volatile uint32_t *) (fb + (uint64_t) (y0 + 10U) * stride))[x0 + 12U];
-	uart_puts_all("[mk] menu text sample before=0x");
-	uart_puthex64_all(sample_before);
-	uart_puts_all("\r\n");
-	delay_ms_calibrated(1U);
-	menu_draw_text_5x7(fb, stride, w, h, x0 + 12U, y0 + 10U, 2U, fg, "FASTBOOT MENU");
-	sample_after = ((volatile uint32_t *) (fb + (uint64_t) (y0 + 10U) * stride))[x0 + 12U];
-	uart_puts_all("[mk] menu text sample after=0x");
-	uart_puthex64_all(sample_after);
-	uart_puts_all("\r\n");
-	delay_ms_calibrated(1U);
-	clean_dcache_range(flush_start, flush_len);
-	menu_draw_dbg_step("p0-text-title-flush");
-	for (i = 0U; i < item_count; i++) {
-		uart_puts_all("[mk] menu draw row text idx=0x");
-		uart_puthex64_all(i);
-		uart_puts_all("\r\n");
-		menu_draw_text_5x7(fb, stride, w, h, x0 + 24U, y0 + row_y[i] + 14U, 2U,
-				  (menu_index == i) ? fg_sel : fg,
-				  fastboot_menu_row_text(continue_available, i));
+	/* Card drawn by the SHARED renderer (stage0/common/mk_menu.c), the same
+	 * code the Qualcomm port calls. This file keeps what is genuinely
+	 * MediaTek — resolving the framebuffer out of the OVL registers, and the
+	 * double-buffered second page below — and owns none of the layout. */
+	{
+		mk_menu_surface_t surf;
+		mk_menu_model_t model;
+		char labels[3][MK_MENU_LABEL_MAX];
+		uint32_t li;
+
+		for (li = 0U; li < item_count && li < 3U; li++) {
+			const char *t = fastboot_menu_row_text(continue_available, li);
+			uint32_t ci = 0U;
+			while (t[ci] != '\0' && ci < (MK_MENU_LABEL_MAX - 1U)) {
+				labels[li][ci] = t[ci];
+				ci++;
+			}
+			labels[li][ci] = '\0';
+		}
+
+		model.title = "FASTBOOT MENU";
+		model.items = labels;
+		model.item_count = item_count;
+		model.selected = menu_index;
+		model.help = help_text;
+		model.secs_left = secs_left;
+		model.counting = 0U;
+
+		mk_ui_surface(fb, stride, w, h, &surf);
+		mk_menu_render(&surf, &model);
 		clean_dcache_range(flush_start, flush_len);
 	}
-	menu_draw_dbg_step("p0-text-help");
-	menu_draw_text_5x7(fb, stride, w, h, x0 + 12U, y0 + help_y, 2U, fg, help_text);
-	clean_dcache_range(flush_start, flush_len);
-	menu_draw_dbg_step("p0-text-help-flush");
 
-	/* Temporarily skip countdown drawing while isolating menu render crash. */
-	secs_len = menu_u32_to_dec(secs_buf, sizeof(secs_buf), secs_left);
-	for (i = 0U; i < sizeof(countdown); i++) {
-		countdown[i] = '\0';
-	}
-	(void) secs_len;
-	(void) secs_buf;
-	(void) countdown;
-	menu_draw_dbg_step("p0-countdown-skip");
+	/* The countdown was never drawn — the original zeroed a buffer and threw
+	 * it away behind a "skip while isolating menu render crash" note. The
+	 * shared renderer keeps secs_left in its model for a caller that wants
+	 * it, and draws the control hints instead. */
+	(void) secs_left;
 
 	menu_draw_dbg_step("p0-flush");
 	clean_dcache_range(flush_start, flush_len);
@@ -937,22 +781,33 @@ void render_fastboot_menu_overlay(const simplefb_info_t *info,
 	if (info != 0 && info->size >= (page_bytes * 2U)) {
 		fb_page1 = fb + page_bytes;
 		menu_draw_dbg_step("p1-fill-bg");
-		menu_fill_rect32(fb_page1, stride, w, h, x0, y0, box_w, box_h, bg);
-		menu_draw_dbg_step("p1-fill-header");
-		menu_fill_rect32(fb_page1, stride, w, h, x0 + 4U, y0 + 4U, box_w - 8U, 26U, accent);
-		for (i = 0U; i < item_count; i++) {
-			menu_fill_rect32(fb_page1, stride, w, h, x0 + 12U, y0 + row_y[i], box_w - 24U, 48U,
-					(menu_index == i) ? row_sel : row_unsel);
+		{
+			mk_menu_surface_t surf1;
+			mk_menu_model_t model1;
+			char labels1[3][MK_MENU_LABEL_MAX];
+			uint32_t li1;
+
+			for (li1 = 0U; li1 < item_count && li1 < 3U; li1++) {
+				const char *t = fastboot_menu_row_text(continue_available, li1);
+				uint32_t ci = 0U;
+				while (t[ci] != '\0' && ci < (MK_MENU_LABEL_MAX - 1U)) {
+					labels1[li1][ci] = t[ci];
+					ci++;
+				}
+				labels1[li1][ci] = '\0';
+			}
+
+			model1.title = "FASTBOOT MENU";
+			model1.items = labels1;
+			model1.item_count = item_count;
+			model1.selected = menu_index;
+			model1.help = help_text;
+			model1.secs_left = secs_left;
+			model1.counting = 0U;
+
+			mk_ui_surface(fb_page1, stride, w, h, &surf1);
+			mk_menu_render(&surf1, &model1);
 		}
-		menu_draw_dbg_step("p1-text-title");
-		menu_draw_text_5x7(fb_page1, stride, w, h, x0 + 12U, y0 + 10U, 2U, fg, "FASTBOOT MENU");
-		for (i = 0U; i < item_count; i++) {
-			menu_draw_text_5x7(fb_page1, stride, w, h, x0 + 24U, y0 + row_y[i] + 14U, 2U,
-					  (menu_index == i) ? fg_sel : fg,
-					  fastboot_menu_row_text(continue_available, i));
-		}
-		menu_draw_dbg_step("p1-text-help");
-		menu_draw_text_5x7(fb_page1, stride, w, h, x0 + 12U, y0 + help_y, 2U, fg, help_text);
 		menu_draw_dbg_step("p1-countdown-skip");
 		flush_start = (uintptr_t) (fb_page1 + (uint64_t) y0 * stride);
 		menu_draw_dbg_step("p1-flush");
@@ -979,145 +834,19 @@ static uint32_t bpp_from_format(const char *fmt)
 	return 4;
 }
 
-static uint8_t glyph_row_for_char(char c, uint32_t row)
-{
-	static const uint8_t glyph_M[7] = {0x11U, 0x1bU, 0x15U, 0x15U, 0x11U, 0x11U, 0x11U};
-	static const uint8_t glyph_i[7] = {0x04U, 0x00U, 0x0cU, 0x04U, 0x04U, 0x04U, 0x0eU};
-	static const uint8_t glyph_n[7] = {0x00U, 0x00U, 0x1aU, 0x15U, 0x11U, 0x11U, 0x11U};
-	static const uint8_t glyph_K[7] = {0x11U, 0x12U, 0x14U, 0x18U, 0x14U, 0x12U, 0x11U};
-	static const uint8_t glyph_e[7] = {0x00U, 0x00U, 0x0eU, 0x11U, 0x1fU, 0x10U, 0x0fU};
-	static const uint8_t glyph_r[7] = {0x00U, 0x00U, 0x16U, 0x19U, 0x10U, 0x10U, 0x10U};
-	static const uint8_t glyph_l[7] = {0x0cU, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U, 0x0eU};
-	const uint8_t *glyph;
 
-	if (row >= 7U) {
-		return 0U;
-	}
 
-	switch (c) {
-	case 'M':
-		glyph = glyph_M;
-		break;
-	case 'i':
-		glyph = glyph_i;
-		break;
-	case 'n':
-		glyph = glyph_n;
-		break;
-	case 'K':
-		glyph = glyph_K;
-		break;
-	case 'e':
-		glyph = glyph_e;
-		break;
-	case 'r':
-		glyph = glyph_r;
-		break;
-	case 'l':
-		glyph = glyph_l;
-		break;
-	default:
-		return 0U;
-	}
 
-	return glyph[row];
-}
-
-static void draw_label_32(volatile uint8_t *fb, uint32_t stride, uint32_t w, uint32_t h)
-{
-	static const char text[] = "MinKernel";
-	const uint32_t glyph_w = 5U;
-	const uint32_t glyph_h = 7U;
-	const uint32_t scale = 4U;
-	const uint32_t spacing = 4U;
-	const uint32_t text_w =
-		((sizeof(text) - 1U) * glyph_w * scale) +
-		((sizeof(text) - 2U) * spacing);
-	uint32_t base_x = 0U;
-	uint32_t base_y = 56U;
-	uint32_t i;
-	uint32_t row;
-	uint32_t col;
-	uint32_t sy;
-	uint32_t sx;
-
-	if (fb == 0 || stride == 0U || w == 0U || h == 0U) {
-		return;
-	}
-
-	if (w > text_w) {
-		base_x = (w - text_w) / 2U;
-	}
-	if (base_y + (glyph_h * scale) >= h) {
-		return;
-	}
-
-	for (i = 0; i < (sizeof(text) - 1U); i++) {
-		uint32_t char_x = base_x + (i * ((glyph_w * scale) + spacing));
-		for (row = 0; row < glyph_h; row++) {
-			uint8_t bits = glyph_row_for_char(text[i], row);
-			for (col = 0; col < glyph_w; col++) {
-				if ((bits & (1U << (glyph_w - 1U - col))) == 0U) {
-					continue;
-				}
-				for (sy = 0; sy < scale; sy++) {
-					volatile uint32_t *line32 =
-						(volatile uint32_t *) (fb + ((uint64_t) (base_y + (row * scale) + sy) * stride));
-					for (sx = 0; sx < scale; sx++) {
-						line32[char_x + (col * scale) + sx] = 0xffffffffU;
-					}
-				}
-			}
-		}
-	}
-}
 
 static void render_logo_page_rgba(volatile uint8_t *fb, uint32_t stride, uint32_t w, uint32_t h)
 {
-	uint32_t logo_w = MK_STAGE0_PEACOCK_LOGO_WIDTH;
-	uint32_t logo_h = MK_STAGE0_PEACOCK_LOGO_HEIGHT;
-	uint32_t logo_x = 0U;
-	uint32_t logo_y = 0U;
-	uint32_t stride_px = stride / 4U;
-	uint32_t x;
-	uint32_t y;
+	mk_menu_surface_t surf;
 
-	if (fb == 0 || stride == 0U || w == 0U || h == 0U) {
-		return;
-	}
-
-	if (logo_w > w) {
-		logo_w = w;
-	}
-	if (logo_h > h) {
-		logo_h = h;
-	}
-	if (w > logo_w) {
-		logo_x = (w - logo_w) / 2U;
-	}
-	if (h > logo_h) {
-		logo_y = (h - logo_h) / 2U;
-	}
-
-	for (y = 0; y < h; y++) {
-		volatile uint32_t *line32 =
-			(volatile uint32_t *) (fb + ((uint64_t) y * stride));
-		for (x = 0; x < stride_px; x++) {
-			line32[x] = 0xff000000U;
-		}
-	}
-
-	draw_label_32(fb, stride, w, h);
-
-	for (y = 0; y < logo_h; y++) {
-		volatile uint32_t *line32 =
-			(volatile uint32_t *) (fb + ((uint64_t) (logo_y + y) * stride));
-		const uint8_t *src =
-			&g_peacock_logo_index[(uint64_t) y * (uint64_t) MK_STAGE0_PEACOCK_LOGO_WIDTH];
-		for (x = 0; x < logo_w; x++) {
-			line32[logo_x + x] = g_peacock_logo_palette[src[x]];
-		}
-	}
+	/* Black field, "MinKernel" wordmark, centred logo — all of it in the
+	 * shared renderer, so this port and the Qualcomm one cannot disagree
+	 * about what the splash looks like. */
+	mk_ui_surface(fb, stride, w, h, &surf);
+	mk_menu_draw_background(&surf);
 }
 
 void try_direct_link_flip_and_disable_strip(const simplefb_info_t *info,

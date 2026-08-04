@@ -28,6 +28,7 @@
 #include "mk_boot.h"
 #include "mk_fdt.h"
 #include "qcom_menu.h"
+#include "qcom_usb.h"
 
 #define BOOT_LABEL      "peacock_boot"
 #define GPT_SIG         "EFI PART"
@@ -225,7 +226,8 @@ static int find_boot_partition(uint64_t *out_lba)
 
 /* Block until POWER is pressed (release first, so the press that got us here
  * does not count twice). */
-static void wait_power_press(void)
+static void wait_power_press(void);
+static __attribute__((unused)) void wait_power_press(void)
 {
 	int prev;
 
@@ -294,9 +296,9 @@ static void reboot_to_fastboot(void)
 	*reason = RESTART_BOOTLOADER;
 	__asm__ volatile("dsb sy" : : : "memory");
 
-	uart_puts_all("[mk] press POWER to finalize reboot\r\n");
-	qcom_fb_puts("\r\n  press POWER to finalize reboot\r\n");
-	wait_power_press();
+	/* One press, not two. The second press existed only to hold the reboot
+	 * log on screen long enough to read the SPMI ownership values; those are
+	 * known now, so it is just friction. */
 
 	/* PSCI first — the path mainline takes. PS_HOLD is the fallback for
 	 * firmware without PSCI, and is known to work here. */
@@ -379,6 +381,58 @@ void mk_stage0_main(uint64_t fdt_ptr)
 	}
 	uart_puts_all("emmc: controller ok\r\n");
 
+	/* USB/fastboot is OFF by default.
+	 *
+	 * The hardware bring-up works — GDSC, clocks, QUSB2 PHY, QSCRATCH VBUS
+	 * override, core init and DEVTEN are all confirmed against a real host,
+	 * which enumerates us at high speed. What does NOT work yet is the gadget
+	 * layer: something in the EP0 path hangs the CPU outright (output stops
+	 * dead, not slowly), and until that is understood it must not sit in the
+	 * boot path. A bootloader that cannot reach its own menu is worse than one
+	 * without fastboot.
+	 *
+	 * Set USB_ENABLE to 1 to work on it. Everything it needs is still here. */
+#define USB_ENABLE 0
+#if USB_ENABLE
+	/* USB bring-up runs by default. POWER exits to the menu at any point.
+	 *
+	 * It used to be gated on holding VOLUME-UP, which was a poor choice: the
+	 * spare test device has no volume buttons at all. Power is the one key
+	 * that definitely exists. */
+	uart_puts_all("[mk] MARK-A usb block entered\r\n");
+	if (qcom_usb_probe()) {
+		uart_puts_all("[mk] MARK-B probe ok\r\n");
+		if (qcom_usb_start_device()) {
+			uart_puts_all("[mk] MARK-C device started\r\n");
+			uint32_t tries;
+			int prev_pw = qcom_key_power_held();
+
+			/* Screen stays quiet while transfers are in flight —
+			 * drawing costs tens of milliseconds and USB control
+			 * transfers have millisecond deadlines. */
+			qcom_fb_set_quiet(1);
+
+			for (tries = 0U; tries < 120000U; tries++) {
+				int pw;
+
+				(void)qcom_usb_poll_events();
+
+				/* Checked every pass so the menu is always one
+				 * press away, not after some fixed timeout. */
+				pw = qcom_key_power_held();
+				if (pw && !prev_pw) {
+					break;
+				}
+				prev_pw = pw;
+			}
+
+			qcom_fb_set_quiet(0);
+			uart_puts_all("[mk] MARK-D poll loop exited\r\n");
+		}
+	}
+	uart_puts_all("[mk] MARK-E usb block exited\r\n");
+#endif
+
 	/* Key probe, in words rather than colour: which key is held is exactly
 	 * the kind of thing a colour code cannot convey to every reader, and a
 	 * sentence says what a stripe cannot. */
@@ -427,6 +481,7 @@ void mk_stage0_main(uint64_t fdt_ptr)
 	/* Both halves exist now — framebuffer out, PMIC keys in — so the
 	 * bootloader can ask instead of guessing. The timeout is in polls rather
 	 * than seconds; see qcom_menu.c for why there is no real clock here. */
+	uart_puts_all("[mk] MARK-F entering menu\r\n");
 	{
 		menu_action_t act = qcom_menu_run(36U);
 
@@ -468,4 +523,25 @@ void mk_stage0_main(uint64_t fdt_ptr)
 	 * a half-booted one is not. */
 	mk_boot_linux(fdt_ptr, boot_lba);
 	uart_puts_all("[mk] handoff returned — boot failed\r\n");
+}
+
+/* Called from the exception vectors in entry.S.
+ *
+ * Prints and parks. Previously VBAR_EL2 still pointed at ABL's table, so a
+ * fault jumped into firmware that had already been torn down — the CPU simply
+ * stopped and every hardware bug looked like "it hangs". ESR names the class
+ * (0x25 = data abort, 0x2f = SError), FAR the address that faulted. */
+void mk_stage0_fault(uint64_t esr, uint64_t far, uint64_t elr);
+
+void mk_stage0_fault(uint64_t esr, uint64_t far, uint64_t elr)
+{
+	uart_puts_all("\r\n[mk] *** EXCEPTION ***\r\n[mk] ESR=0x");
+	uart_puthex64_all(esr);
+	uart_puts_all("  EC=0x");
+	uart_puthex64_all((esr >> 26) & 0x3FU);
+	uart_puts_all("\r\n[mk] FAR=0x");
+	uart_puthex64_all(far);
+	uart_puts_all("\r\n[mk] ELR=0x");
+	uart_puthex64_all(elr);
+	uart_puts_all("\r\n");
 }

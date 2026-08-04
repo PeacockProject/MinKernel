@@ -37,6 +37,9 @@ STAGE0_OBJS := \
 	$(STAGE0_OUT_DIR)/qcom_spmi.o \
 	$(STAGE0_OUT_DIR)/qcom_keys.o \
 	$(STAGE0_OUT_DIR)/qcom_menu.o \
+	$(STAGE0_OUT_DIR)/qcom_usb.o \
+	$(STAGE0_OUT_DIR)/qcom_gcc.o \
+	$(STAGE0_OUT_DIR)/mk_menu.o \
 	$(STAGE0_OUT_DIR)/qcom_compat.o \
 	$(STAGE0_OUT_DIR)/inflate.o \
 	$(STAGE0_OUT_DIR)/inffast.o \
@@ -72,7 +75,8 @@ STAGE0_KPAYLOAD_OBJS := \
 	$(STAGE0_OUT_DIR)/mtk_dsi.o \
 	$(STAGE0_OUT_DIR)/mtk_pwm.o \
 	$(STAGE0_OUT_DIR)/mtk_usb.o \
-	$(STAGE0_OUT_DIR)/mk_ui.o
+	$(STAGE0_OUT_DIR)/mk_ui.o \
+	$(STAGE0_OUT_DIR)/mk_menu.o
 DEVICE ?= oppo-a16
 DEVICE_PROFILE_MK := devices/$(DEVICE)/profile.mk
 BOOTIMG_OUT_DIR := out/bootimg
@@ -166,7 +170,7 @@ bootimg-nokernel: stage0-kpayload | $(BOOTIMG_OUT_DIR)
 $(STAGE0_OUT_DIR)/kernel_payload.o: $(STAGE0_DIR)/kernel_payload.S | $(STAGE0_OUT_DIR)
 	$(CLANG) -target aarch64-none-elf -ffreestanding -fno-stack-protector -nostdlib -c $< -o $@
 
-$(STAGE0_OUT_DIR)/kernel_payload_main.o: $(STAGE0_DIR)/kernel_payload_main.c $(STAGE0_DIR)/mtk_panel.h $(STAGE0_DIR)/mtk_display.h $(STAGE0_DIR)/peacock_logo_asset.h | $(STAGE0_OUT_DIR)
+$(STAGE0_OUT_DIR)/kernel_payload_main.o: $(STAGE0_DIR)/kernel_payload_main.c $(STAGE0_DIR)/mtk_panel.h $(STAGE0_DIR)/mtk_display.h stage0/common/peacock_logo_asset.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
 
 # MediaTek-only: prerequisites name headers that exist only in that tree.
@@ -190,7 +194,7 @@ $(STAGE0_OUT_DIR)/mk_ext2.o: $(STAGE0_DIR)/mk_ext2.c $(STAGE0_DIR)/mk_ext2.h $(S
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
 endif
 
-STAGE0_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -O2 -mgeneral-regs-only
+STAGE0_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -O2 -mgeneral-regs-only -Istage0/common
 
 ZLIB_STAGE0_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -O2 -mgeneral-regs-only -DZ_SOLO -I$(STAGE0_DIR)
 
@@ -233,7 +237,11 @@ $(STAGE0_OUT_DIR)/mtk_pwm.o: $(STAGE0_DIR)/mtk_pwm.c $(STAGE0_DIR)/mtk_pwm.h | $
 $(STAGE0_OUT_DIR)/mtk_usb.o: $(STAGE0_DIR)/mtk_usb.c $(STAGE0_DIR)/mtk_usb.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) -c $< -o $@
 
-$(STAGE0_OUT_DIR)/mk_ui.o: $(STAGE0_DIR)/mk_ui.c $(STAGE0_DIR)/mk_ui.h $(STAGE0_DIR)/mk_common.h $(STAGE0_DIR)/peacock_logo_asset.h | $(STAGE0_OUT_DIR)
+# SoC-independent code shared with the Qualcomm port.
+$(STAGE0_OUT_DIR)/mk_menu.o: stage0/common/mk_menu.c stage0/common/mk_menu.h stage0/common/peacock_logo_asset.h | $(STAGE0_OUT_DIR)
+	$(CLANG) $(STAGE0_CFLAGS) -c $< -o $@
+
+$(STAGE0_OUT_DIR)/mk_ui.o: $(STAGE0_DIR)/mk_ui.c $(STAGE0_DIR)/mk_ui.h $(STAGE0_DIR)/mk_common.h stage0/common/peacock_logo_asset.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
 
 $(STAGE0_KPAYLOAD_ELF): $(STAGE0_KPAYLOAD_OBJS) $(STAGE0_DIR)/kernel_payload.ld
@@ -263,13 +271,18 @@ ifeq ($(SOC),qcom)
 QCOM_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin \
 	-fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror \
 	-Wno-unused-parameter -Wno-sign-compare -O2 -mgeneral-regs-only \
-	-DZ_SOLO -I$(STAGE0_DIR)
+	-DZ_SOLO -I$(STAGE0_DIR) -Istage0/common
 
 $(STAGE0_OUT_DIR)/%.o: $(STAGE0_DIR)/%.S | $(STAGE0_OUT_DIR)
 	$(CLANG) -target aarch64-none-elf -ffreestanding -fno-stack-protector \
 		-nostdlib -c $< -o $@
 
 $(STAGE0_OUT_DIR)/%.o: $(STAGE0_DIR)/%.c | $(STAGE0_OUT_DIR)
+	$(CLANG) $(QCOM_CFLAGS) -c $< -o $@
+
+# SoC-independent code shared with the MediaTek port. Kept in its own directory
+# so neither tree owns it and neither can quietly fork it.
+$(STAGE0_OUT_DIR)/%.o: stage0/common/%.c | $(STAGE0_OUT_DIR)
 	$(CLANG) $(QCOM_CFLAGS) -c $< -o $@
 
 endif

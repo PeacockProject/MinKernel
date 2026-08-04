@@ -42,6 +42,9 @@ static uint32_t g_band;
 /* Text cursor, in character cells. */
 static uint32_t g_col;
 static uint32_t g_row;
+
+/* Defined below, next to the rest of the cache maintenance. */
+static void fb_flush_range(uint32_t y0, uint32_t y1);
 /* 3x scale: 8x16 glyphs are unreadable on a 1080x2340 panel at 1x. */
 #define TEXT_SCALE   2U
 #define CELL_W       (FONT_W * TEXT_SCALE)
@@ -96,6 +99,7 @@ void qcom_fb_clear(uint32_t rgb)
 			row[x] = rgb;
 		}
 	}
+	fb_flush_range(0U, g_height);
 }
 
 void qcom_fb_band(uint32_t rgb)
@@ -123,6 +127,77 @@ void qcom_fb_band(uint32_t rgb)
 }
 
 
+static uint32_t g_fg = TEXT_FG;
+static uint32_t g_bg = TEXT_BG;
+
+/* Cache maintenance over the framebuffer.
+ *
+ * entry.S DOCUMENTS "MMU off, caches off" on entry but never enforces it, and
+ * that assumption is wrong here: ABL is UEFI, and UEFI runs with the MMU and
+ * D-cache enabled, mapping its splash buffer as Normal write-back so drawing a
+ * logo is not a stream of uncached stores.
+ *
+ * The failure that pointed here: the menu drew its title and all four entries,
+ * and NOTHING below them — the hint row and the liveness row were simply
+ * absent, on every boot. That is the signature of a dirty write-back cache
+ * rather than a hang. Earlier rows reach the panel because later stores evict
+ * them; the final stores of a frame are still sitting in the cache when the
+ * user photographs the screen. The menu looked frozen because the last thing
+ * drawn each frame is exactly the thing that never became visible.
+ *
+ * Cleaning by VA after each frame makes what we wrote what is displayed. This
+ * is a no-op cost if the caches really are off, so it is unconditionally
+ * correct rather than conditional on probing SCTLR. */
+#define CACHE_LINE 64ULL
+
+static void fb_flush_range(uint32_t y0, uint32_t y1)
+{
+	uint64_t start;
+	uint64_t end;
+	uint64_t p;
+
+	if (g_fb == 0) {
+		return;
+	}
+	if (y1 > g_height) {
+		y1 = g_height;
+	}
+	if (y0 >= y1) {
+		return;
+	}
+
+	start = (uint64_t)(uintptr_t)(g_fb + ((uint64_t)y0 * g_stride_px));
+	end = (uint64_t)(uintptr_t)(g_fb + ((uint64_t)y1 * g_stride_px));
+	start &= ~(CACHE_LINE - 1ULL);
+
+	for (p = start; p < end; p += CACHE_LINE) {
+		__asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+	}
+	__asm__ volatile("dsb sy" : : : "memory");
+}
+
+void qcom_fb_flush(void)
+{
+	fb_flush_range(0U, g_height);
+}
+
+/* SCTLR of the current EL, so the cache question is answered by the hardware
+ * instead of by assumption. Bit 0 = M (MMU), bit 2 = C (D-cache), bit 12 = I. */
+uint32_t qcom_sctlr(void)
+{
+	uint64_t el;
+	uint64_t v = 0ULL;
+
+	__asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+	el = (el >> 2) & 3ULL;
+	if (el >= 2ULL) {
+		__asm__ volatile("mrs %0, sctlr_el2" : "=r"(v));
+	} else {
+		__asm__ volatile("mrs %0, sctlr_el1" : "=r"(v));
+	}
+	return (uint32_t)((v & 0xFFFFU) | (el << 24));
+}
+
 static void fb_draw_glyph(uint32_t px, uint32_t py, char c)
 {
 	const uint8_t *g;
@@ -144,7 +219,7 @@ static void fb_draw_glyph(uint32_t px, uint32_t py, char c)
 		for (bit = 0U; bit < FONT_W; bit++) {
 			/* MSB is leftmost. */
 			uint32_t on = (bits >> (7U - bit)) & 1U;
-			uint32_t colour = on ? TEXT_FG : TEXT_BG;
+			uint32_t colour = on ? g_fg : g_bg;
 			for (sy = 0U; sy < TEXT_SCALE; sy++) {
 				uint32_t y = py + (row * TEXT_SCALE) + sy;
 				volatile uint32_t *r;
@@ -204,4 +279,44 @@ void qcom_fb_puts(const char *s)
 		qcom_fb_putc(*s);
 		s++;
 	}
+	/* The scrolling console can wrap mid-string, so the touched rows are not
+	 * a simple range — flush everything. Not a hot path: this is the boot log,
+	 * a few hundred lines over a whole boot. */
+	fb_flush_range(0U, g_height);
+}
+
+
+void qcom_fb_puts_at(uint32_t col, uint32_t row, const char *s,
+                     uint32_t fg, uint32_t bg)
+{
+	uint32_t c = col;
+
+	if (g_fb == 0 || s == 0) {
+		return;
+	}
+	g_fg = fg;
+	g_bg = bg;
+	while (*s != '\0') {
+		if ((TEXT_SIDE_PAD + ((c + 1U) * CELL_W)) > (g_width - TEXT_SIDE_PAD)) {
+			break;
+		}
+		fb_draw_glyph(TEXT_SIDE_PAD + (c * CELL_W),
+		              TEXT_TOP_PAD + (row * CELL_H), *s);
+		c++;
+		s++;
+	}
+	g_fg = TEXT_FG;
+	g_bg = TEXT_BG;
+	/* Only the one text row was touched — flushing the whole 10 MB buffer per
+	 * string would dominate the frame time for no benefit. */
+	fb_flush_range(TEXT_TOP_PAD + (row * CELL_H),
+	               TEXT_TOP_PAD + ((row + 1U) * CELL_H));
+}
+
+uint32_t qcom_fb_rows(void)
+{
+	if (g_fb == 0 || CELL_H == 0U) {
+		return 0U;
+	}
+	return (g_height - TEXT_TOP_PAD) / CELL_H;
 }

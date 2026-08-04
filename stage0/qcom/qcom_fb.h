@@ -20,7 +20,23 @@ void qcom_fb_init(const void *fdt);
  * sentence. uart_puts_all() mirrors into here, so every existing message in
  * mk_boot/mk_ext2/stage0 appears on screen with no call-site changes. */
 void qcom_fb_puts(const char *s);
+
+/* Draw at an explicit character cell, with colours. Used by the menu, which
+ * redraws rows in place rather than scrolling. */
+void qcom_fb_puts_at(uint32_t col, uint32_t row, const char *s,
+                     uint32_t fg, uint32_t bg);
+uint32_t qcom_fb_rows(void);
 void qcom_fb_putc(char c);
+
+/* Clean the framebuffer out of the D-cache so what was written is what is
+ * displayed. ABL hands over with the MMU and caches ON (it is UEFI), and the
+ * buffer is mapped write-back, so without this the last stores of a frame stay
+ * dirty in cache and never reach the panel. */
+void qcom_fb_flush(void);
+
+/* SCTLR of the current EL, packed as (EL << 24) | (SCTLR & 0xFFFF).
+ * Bit 0 = M (MMU on), bit 2 = C (D-cache on), bit 12 = I (I-cache on). */
+uint32_t qcom_sctlr(void);
 
 /* Paint the next band. Colour is 0x00RRGGBB. */
 void qcom_fb_band(uint32_t rgb);

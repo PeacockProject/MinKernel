@@ -36,6 +36,7 @@ STAGE0_OBJS := \
 	$(STAGE0_OUT_DIR)/qcom_fb.o \
 	$(STAGE0_OUT_DIR)/qcom_spmi.o \
 	$(STAGE0_OUT_DIR)/qcom_keys.o \
+	$(STAGE0_OUT_DIR)/qcom_menu.o \
 	$(STAGE0_OUT_DIR)/qcom_compat.o \
 	$(STAGE0_OUT_DIR)/inflate.o \
 	$(STAGE0_OUT_DIR)/inffast.o \

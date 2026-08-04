@@ -19,9 +19,31 @@ endif
 STAGE0_OUT_DIR := out/stage0
 STAGE0_ELF := $(STAGE0_OUT_DIR)/mk-stage0.elf
 STAGE0_BIN := $(STAGE0_OUT_DIR)/mk-stage0.bin
+ifeq ($(SOC),qcom)
+# The Qualcomm tree is a single stage0 image: unlike the MediaTek build there is
+# no separate kernel_payload with its own main, because ABL hands off with the
+# ARM64 Linux boot protocol and this IS the payload.
+STAGE0_OBJS := \
+	$(STAGE0_OUT_DIR)/entry.o \
+	$(STAGE0_OUT_DIR)/qcom_chainload.o \
+	$(STAGE0_OUT_DIR)/stage0.o \
+	$(STAGE0_OUT_DIR)/mk_boot.o \
+	$(STAGE0_OUT_DIR)/mk_ext2.o \
+	$(STAGE0_OUT_DIR)/mk_fdt.o \
+	$(STAGE0_OUT_DIR)/mk_zlib_gzip.o \
+	$(STAGE0_OUT_DIR)/qcom_storage.o \
+	$(STAGE0_OUT_DIR)/qcom_uart.o \
+	$(STAGE0_OUT_DIR)/qcom_compat.o \
+	$(STAGE0_OUT_DIR)/inflate.o \
+	$(STAGE0_OUT_DIR)/inffast.o \
+	$(STAGE0_OUT_DIR)/inftrees.o \
+	$(STAGE0_OUT_DIR)/adler32.o \
+	$(STAGE0_OUT_DIR)/zutil.o
+else
 STAGE0_OBJS := \
 	$(STAGE0_OUT_DIR)/entry.o \
 	$(STAGE0_OUT_DIR)/stage0.o
+endif
 STAGE0_KPAYLOAD_ELF := $(STAGE0_OUT_DIR)/mk-kpayload.elf
 STAGE0_KPAYLOAD_BIN := $(STAGE0_OUT_DIR)/mk-kpayload.bin
 STAGE0_KPAYLOAD_GZ := $(STAGE0_OUT_DIR)/mk-kpayload.bin.gz
@@ -97,7 +119,13 @@ endif
 
 all: stage0 bootimg-nokernel
 
+# On Qualcomm there is no separate kernel_payload: ABL hands off with the ARM64
+# Linux boot protocol, so stage0 IS the payload and builds as one image.
+ifeq ($(SOC),qcom)
+stage0: $(STAGE0_ELF) $(STAGE0_BIN)
+else
 stage0: $(STAGE0_ELF) $(STAGE0_BIN) stage0-kpayload
+endif
 
 $(STAGE0_OUT_DIR):
 	mkdir -p $@
@@ -129,8 +157,11 @@ $(STAGE0_OUT_DIR)/kernel_payload.o: $(STAGE0_DIR)/kernel_payload.S | $(STAGE0_OU
 $(STAGE0_OUT_DIR)/kernel_payload_main.o: $(STAGE0_DIR)/kernel_payload_main.c $(STAGE0_DIR)/mtk_panel.h $(STAGE0_DIR)/mtk_display.h $(STAGE0_DIR)/peacock_logo_asset.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
 
+# MediaTek-only: prerequisites name headers that exist only in that tree.
+ifneq ($(SOC),qcom)
 $(STAGE0_OUT_DIR)/mk_boot.o: $(STAGE0_DIR)/mk_boot.c $(STAGE0_DIR)/mk_boot.h $(STAGE0_DIR)/mk_ext2.h $(STAGE0_DIR)/mk_ui.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
+endif
 
 $(STAGE0_OUT_DIR)/mk_fdt.o: $(STAGE0_DIR)/mk_fdt.c $(STAGE0_DIR)/mk_fdt.h $(STAGE0_DIR)/mk_common.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
@@ -141,8 +172,11 @@ $(STAGE0_OUT_DIR)/mk_wdt.o: $(STAGE0_DIR)/mk_wdt.c $(STAGE0_DIR)/mk_wdt.h $(STAG
 $(STAGE0_OUT_DIR)/mk_pmic.o: $(STAGE0_DIR)/mk_pmic.c $(STAGE0_DIR)/mk_pmic.h $(STAGE0_DIR)/mk_common.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
 
+# MediaTek-only: prerequisites name headers that exist only in that tree.
+ifneq ($(SOC),qcom)
 $(STAGE0_OUT_DIR)/mk_ext2.o: $(STAGE0_DIR)/mk_ext2.c $(STAGE0_DIR)/mk_ext2.h $(STAGE0_DIR)/mtk_storage.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
+endif
 
 STAGE0_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -O2 -mgeneral-regs-only
 
@@ -204,3 +238,26 @@ stage0-clean:
 
 clean:
 	rm -rf $(STAGE0_OUT_DIR)
+
+# ---------------------------------------------------------------------------
+# Qualcomm (SOC=qcom) build rules.
+#
+# The MediaTek tree uses explicit per-object rules naming each header; those
+# stay authoritative for it. The qcom tree is small and uniform, so pattern
+# rules are enough — and keeping them inside this guard means nothing here can
+# change how the MediaTek image is built.
+ifeq ($(SOC),qcom)
+
+QCOM_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin \
+	-fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror \
+	-Wno-unused-parameter -Wno-sign-compare -O2 -mgeneral-regs-only \
+	-DZ_SOLO -I$(STAGE0_DIR)
+
+$(STAGE0_OUT_DIR)/%.o: $(STAGE0_DIR)/%.S | $(STAGE0_OUT_DIR)
+	$(CLANG) -target aarch64-none-elf -ffreestanding -fno-stack-protector \
+		-nostdlib -c $< -o $@
+
+$(STAGE0_OUT_DIR)/%.o: $(STAGE0_DIR)/%.c | $(STAGE0_OUT_DIR)
+	$(CLANG) $(QCOM_CFLAGS) -c $< -o $@
+
+endif

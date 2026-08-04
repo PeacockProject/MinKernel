@@ -47,7 +47,9 @@ leaves the card in a state the kernel then has to recover from.
 
 ## Status
 
-Done: the SoC-neutral tree compiles clean for `aarch64-none-elf` with
+Done: `make SOC=qcom` produces a complete 58 KB stage0 image — GPT scan (top-level
+and nested), ext2, extlinux, FDT patch and the Linux handoff all link. The
+MediaTek build is unaffected and still produces its kpayload.
 `-Wall -Wextra -Werror`; eMMC read and a GENI UART exist; the Makefile selects
 the tree via `SOC=`.
 

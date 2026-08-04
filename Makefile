@@ -1,7 +1,21 @@
 CLANG ?= clang
 LD_LLD ?= ld.lld
 
+# SoC selects which stage0 tree is built. The trees are intentionally SEPARATE
+# COPIES rather than one tree with a platform abstraction: the MediaTek port is
+# the only one with hardware that has been booted, and it can no longer be
+# tested (the A16 it was written for is gone). Refactoring shared code you
+# cannot run is how a working port quietly rots — so mtk is frozen, and qcom
+# gets its own copy of the SoC-neutral parts (ext2, FDT, extlinux, zlib).
+#
+#   make            -> MediaTek  (stage0/aarch64, unchanged)
+#   make SOC=qcom   -> Qualcomm  (stage0/qcom, SM6125/trinket)
+SOC ?= mtk
+ifeq ($(SOC),qcom)
+STAGE0_DIR := stage0/qcom
+else
 STAGE0_DIR := stage0/aarch64
+endif
 STAGE0_OUT_DIR := out/stage0
 STAGE0_ELF := $(STAGE0_OUT_DIR)/mk-stage0.elf
 STAGE0_BIN := $(STAGE0_OUT_DIR)/mk-stage0.bin

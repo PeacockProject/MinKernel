@@ -1,0 +1,26 @@
+#ifndef QCOM_STORAGE_H
+#define QCOM_STORAGE_H
+
+#include <stdint.h>
+
+/* The entire storage contract stage0 needs: read one 512-byte sector.
+ * mk_ext2.c is written against this and nothing else, which is why the ext2 /
+ * FDT / extlinux code ports between SoCs untouched.
+ *
+ * Returns 1 on success, 0 on failure. */
+int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512);
+
+/* Bring the eMMC host to a state where read_sector works. Safe to call more
+ * than once. Returns 1 on success. */
+int mk_stage0_storage_init(void);
+
+/* Called by the ext2 reader between sectors on long reads. On MediaTek this
+ * kicked the watchdog LK left armed. ABL normally disables the APSS watchdog
+ * before handing off, so this is a no-op here — but it is kept as a real hook
+ * rather than #define'd away, because if a board DOES arrive with the watchdog
+ * armed the symptom is a spontaneous reset partway through loading the kernel,
+ * and that is far easier to fix if there is already somewhere obvious to put
+ * the pet. */
+void mk_stage0_storage_pet_wdt(void);
+
+#endif /* QCOM_STORAGE_H */

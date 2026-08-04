@@ -47,19 +47,26 @@ leaves the card in a state the kernel then has to recover from.
 
 ## Status
 
-Done: `make SOC=qcom` produces a complete 58 KB stage0 image — GPT scan (top-level
-and nested), ext2, extlinux, FDT patch and the Linux handoff all link. The
-MediaTek build is unaffected and still produces its kpayload.
-`-Wall -Wextra -Werror`; eMMC read and a GENI UART exist; the Makefile selects
-the tree via `SOC=`.
+`make SOC=qcom` produces a complete 58 KB stage0 image. The whole path links:
+entry → GPT scan (top-level *and* nested) → ext2 → `extlinux.conf` → FDT patch →
+jump. Built with `-Wall -Wextra -Werror`. The MediaTek build is unaffected and
+still produces its kpayload.
 
-**Not done — this does not boot yet.** Still needed:
+**Untested on hardware — none of this has ever run.** In rough order of how
+likely each is to be what breaks first:
 
-1. `stage0.c` / main: GPT parse → find the subpartition → ext2 → `extlinux.conf`
-   → FDT patch → jump. All the pieces exist; nothing calls them in order.
-2. The `kernel_payload` wrapper (the ARM64 Linux-header form ABL actually loads).
-3. Nothing here has run on hardware. The eMMC driver in particular is written
-   from the SDHCI spec plus the DTS, and has never moved a byte.
+1. **The eMMC driver.** Written from the SDHCI spec plus the DTS; it has never
+   moved a byte. The bet that ABL leaves the controller usable is reasonable but
+   unverified — if it is wrong, `mk_stage0_storage_init()` is where to look.
+2. **The nested-GPT assumption.** The scan expects PRP's layout. On a device
+   partitioned some other way the top-level pass should catch it, but neither
+   path has seen a real disk.
+3. **Entry conditions.** `entry.S` does not capture EL2 state, so the EL2
+   restore is deliberately inert (`__mk_saved_el2_valid` stays 0). If ABL hands
+   off at EL2 and Linux is unhappy, that is the thread to pull.
+4. **The boot image wrapper.** stage0 is a raw binary; ABL wants an Android boot
+   image whose kernel is an ARM64 Linux-header payload. `tools/pack-bootimg.sh`
+   exists for MediaTek — the qcom equivalent has not been wired up.
 
 ## Debugging reality
 

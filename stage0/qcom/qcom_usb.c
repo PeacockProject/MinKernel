@@ -334,20 +334,20 @@ int qcom_usb_probe(void)
 			uart_puthex64_all((r32(gr0 + 0xC00U + (4U * i)) >> 16) & 3U);
 			uart_puts_all("\r\n");
 
-			/* Force BYPASS for our stream.
+			/* DO NOT write S2CR. Verified on hardware: writing
+			 * (1<<16) to request BYPASS reads back as 0x00020000,
+			 * i.e. TYPE=2 = FAULT -- the write is transformed, not
+			 * applied, and the USB block then dies immediately after
+			 * this point instead of reaching device init. SMMU global
+			 * registers are frequently secure-only on Qualcomm.
 			 *
-			 * TYPE=0 is TRANSLATION through a context bank whose page
-			 * tables belong to ABL, and they do not map our BSS. Every
-			 * dwc3 DMA to a TRB or data buffer therefore faults, the NoC
-			 * error escalates, and TZ hard-resets the SoC — which is the
-			 * "hang" this has looked like all along.
-			 *
-			 * Only this stream is touched. Do NOT set sCR0.CLIENTPD:
-			 * that would bypass every master on this SMMU at once. */
-			w32(gr0 + 0xC00U + (4U * i), 1U << 16);
-			uart_puts_all("[mk] smmu: forced BYPASS, S2CR now=0x");
-			uart_puthex64_all(r32(gr0 + 0xC00U + (4U * i)));
-			uart_puts_all("\r\n");
+			 * Leave the stream as ABL configured it (TYPE=0,
+			 * TRANSLATION via context bank 1). Note event-buffer DMA
+			 * DOES work under that mapping, so ABL's tables evidently
+			 * cover DRAM and the SMMU may not be the fault at all.
+			 * Never touch sCR0.CLIENTPD -- it bypasses every master. */
+
+
 		}
 	}
 

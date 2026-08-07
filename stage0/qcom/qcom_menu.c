@@ -222,6 +222,8 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 	draw_menu(sel, 9U, counting, 1);
 	MARK(6U, 'G');
 
+	uint32_t last_cmds = qcom_usb_cmd_count();
+
 	for (;;) {
 		uint32_t p;
 		int redraw = 0;
@@ -267,6 +269,22 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 				break;
 			}
 			delay_poll();
+		}
+
+		/* A live fastboot session cancels the auto-boot countdown.
+		 *
+		 * Otherwise the menu wanders off and boots while the user is in
+		 * the middle of talking to the device -- the timeout is there
+		 * for an unattended phone, and a phone answering commands is by
+		 * definition not unattended. */
+		{
+			uint32_t cmds = qcom_usb_cmd_count();
+
+			if (cmds != last_cmds) {
+				last_cmds = cmds;
+				counting = 0;
+				ticks = 0U;
+			}
 		}
 
 		if (counting) {

@@ -1395,9 +1395,22 @@ static void fb_reply(const char *tag, const char *msg)
 	qcom_usb_bulk_send(out, n);
 }
 
+/* Bumped on every command received. The menu watches this so its timeout does
+ * not fire out from under an active fastboot session. */
+static uint32_t g_cmd_count;
+
+uint32_t qcom_usb_cmd_count(void);
+
+uint32_t qcom_usb_cmd_count(void)
+{
+	return g_cmd_count;
+}
+
 void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 {
 	uint32_t i;
+
+	g_cmd_count++;
 
 	{
 		/* uart_puts_all() is the only sink available, so NUL-terminate

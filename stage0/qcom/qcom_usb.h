@@ -46,4 +46,6 @@ void qcom_usb_ep0_init(void);
 /* Dispatch one raw controller event word. */
 void qcom_usb_handle_event(uint32_t evt);
 
+uint32_t qcom_usb_cmd_count(void);
+
 #endif /* QCOM_USB_H */

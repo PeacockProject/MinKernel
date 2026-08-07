@@ -870,9 +870,66 @@ static const uint8_t DEV_DESC[18] = {
 	0xD1, 0x18,
 	0xE0, 0x4E,
 	0x00, 0x01,
-	0, 0, 0,
+	1, 2, 3,          /* iManufacturer, iProduct, iSerialNumber */
 	1
 };
+
+/* String descriptors.
+ *
+ * Without these the host has no serial to show and `fastboot devices` prints
+ * ???????????? -- it had nothing to print, which is not a communication
+ * failure. USB strings are UTF-16LE behind a 2-byte header (length, type 3),
+ * so the ASCII below is expanded on the fly rather than stored twice.
+ */
+static const char STR_MFR[]     = "MinKernel";
+static const char STR_PRODUCT[] = "MinKernel";
+
+/* One fixed serial for now. Both ginkgo units will report the same value --
+ * fine for a single phone on the bench, wrong the moment two are attached.
+ * The real fix is reading the SoC serial out of SMEM. */
+static const char STR_SERIAL[]  = "MinKernel-ginkgo";
+
+/* Index 0 is the language ID list; 0x0409 is en-US. */
+static const uint8_t STR_LANGID[4] = { 4, 3, 0x09, 0x04 };
+
+/* Expand ASCII into a UTF-16LE string descriptor. Returns its total length, or
+ * 0 for an index we do not publish (the caller then stalls the request). */
+static uint32_t build_string_desc(uint32_t index, uint8_t *out)
+{
+	const char *src;
+	uint32_t n = 0U;
+	uint32_t i;
+
+	if (index == 0U) {
+		for (i = 0U; i < sizeof(STR_LANGID); i++) {
+			out[i] = STR_LANGID[i];
+		}
+		return (uint32_t)sizeof(STR_LANGID);
+	}
+	if (index == 1U) {
+		src = STR_MFR;
+	} else if (index == 2U) {
+		src = STR_PRODUCT;
+	} else if (index == 3U) {
+		src = STR_SERIAL;
+	} else {
+		return 0U;
+	}
+
+	while (src[n] != '\0') {
+		n++;
+	}
+	if ((2U + (n * 2U)) > 250U) {
+		n = (250U - 2U) / 2U;
+	}
+	out[0] = (uint8_t)(2U + (n * 2U));
+	out[1] = 3U;
+	for (i = 0U; i < n; i++) {
+		out[2U + (i * 2U)] = (uint8_t)src[i];
+		out[3U + (i * 2U)] = 0U;
+	}
+	return 2U + (n * 2U);
+}
 
 static const uint8_t CFG_DESC[32] = {
 	9, 2, 32, 0, 1, 1, 0, 0x80, 0xFA,
@@ -1103,6 +1160,15 @@ static void ep0_handle_setup(void)
 		} else if (type == 2U) {
 			src = CFG_DESC;
 			len = 32U;
+		} else if (type == 3U) {          /* STRING */
+			/* Built into g_ep0_data directly; the copy below is a
+			 * self-copy in that case, which is harmless. */
+			uint32_t slen = build_string_desc(wval & 0xFFU,
+			                                  g_ep0_data);
+			if (slen != 0U) {
+				src = g_ep0_data;
+				len = slen;
+			}
 		}
 	} else if (breq == 5U) {                /* SET_ADDRESS */
 		/* Program DCFG NOW, on the SETUP -- not after the status stage.
@@ -1352,7 +1418,14 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 	if (cmd_is(buf, len, "getvar:version")) {
 		fb_reply("OKAY", "0.4");
 	} else if (cmd_is(buf, len, "getvar:product")) {
-		fb_reply("OKAY", "ginkgo");
+		/* Deliberately NOT plain "ginkgo": ABL's own fastboot answers
+		 * getvar:product with exactly that, and getvar:version with
+		 * "0.4", so identical replies make it impossible to tell from
+		 * the host whether stage0 or ABL is answering -- which has
+		 * already caused a working run to be misread as a failing one.
+		 * The device-side UART log is the real evidence; this just
+		 * makes the host side unambiguous too. */
+		fb_reply("OKAY", "MinKernel");
 	} else if (cmd_is(buf, len, "getvar:")) {
 		/* Unknown variable: an empty OKAY is the protocol's "no value",
 		 * which fastboot renders as a blank rather than an error. */

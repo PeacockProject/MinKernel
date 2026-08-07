@@ -277,6 +277,80 @@ int qcom_usb_probe(void)
 		return 0;
 	}
 
+	/* SMMU state for OUR stream, printed while the UART still works.
+	 *
+	 * The phone HARD-RESETS during USB (ABL logs PONReason HARD_RESET), which
+	 * on Qualcomm is what an unrecoverable NoC error escalates to. dwc3 is
+	 * behind apps_smmu with StreamID 0x100 (DT: iommus = <&apps_smmu 0x100 0>),
+	 * so a DMA to an address the SMMU will not translate is the obvious
+	 * candidate. Offsets from drivers/iommu/arm/arm-smmu/arm-smmu.h:
+	 *   sCR0 GR0+0x00 (CLIENTPD bit0, USFCFG bit10), ID0 GR0+0x20 (NUMSMRG 7:0)
+	 *   SMR(n) GR0+0x800+4n (VALID bit31, MASK 31:16, ID 15:0)
+	 *   S2CR(n) GR0+0xC00+4n (TYPE 17:16: 0=TRANS 1=BYPASS 2=FAULT)
+	 *   sGFSR GR0+0x48, sGFSYNR0/1/2 GR0+0x50/54/58
+	 */
+	{
+		unsigned long gr0 = 0x0C600000UL;
+		uint32_t scr0 = r32(gr0 + 0x00U);
+		uint32_t id0  = r32(gr0 + 0x20U);
+		uint32_t nsmr = id0 & 0xFFU;
+		uint32_t i;
+
+		uart_puts_all("[mk] smmu: sCR0=0x");
+		uart_puthex64_all(scr0);
+		uart_puts_all(" CLIENTPD=");
+		uart_puthex64_all(scr0 & 1U);
+		uart_puts_all(" USFCFG=");
+		uart_puthex64_all((scr0 >> 10) & 1U);
+		uart_puts_all(" nSMR=0x");
+		uart_puthex64_all(nsmr);
+		uart_puts_all("\r\n[mk] smmu: sGFSR=0x");
+		uart_puthex64_all(r32(gr0 + 0x48U));
+		uart_puts_all(" SYNR1=0x");
+		uart_puthex64_all(r32(gr0 + 0x54U));
+		uart_puts_all("\r\n");
+
+		if (nsmr > 128U) {
+			nsmr = 128U;
+		}
+		for (i = 0U; i < nsmr; i++) {
+			uint32_t smr = r32(gr0 + 0x800U + (4U * i));
+			uint32_t sid;
+			uint32_t msk;
+
+			if ((smr & 0x80000000U) == 0U) {
+				continue;
+			}
+			sid = smr & 0xFFFFU;
+			msk = (smr >> 16) & 0x7FFFU;
+			if (((0x100U & ~msk) != (sid & ~msk))) {
+				continue;
+			}
+			uart_puts_all("[mk] smmu: SID 0x100 matches SMR[");
+			uart_puthex64_all(i);
+			uart_puts_all("] S2CR=0x");
+			uart_puthex64_all(r32(gr0 + 0xC00U + (4U * i)));
+			uart_puts_all(" TYPE=");
+			uart_puthex64_all((r32(gr0 + 0xC00U + (4U * i)) >> 16) & 3U);
+			uart_puts_all("\r\n");
+
+			/* Force BYPASS for our stream.
+			 *
+			 * TYPE=0 is TRANSLATION through a context bank whose page
+			 * tables belong to ABL, and they do not map our BSS. Every
+			 * dwc3 DMA to a TRB or data buffer therefore faults, the NoC
+			 * error escalates, and TZ hard-resets the SoC — which is the
+			 * "hang" this has looked like all along.
+			 *
+			 * Only this stream is touched. Do NOT set sCR0.CLIENTPD:
+			 * that would bypass every master on this SMMU at once. */
+			w32(gr0 + 0xC00U + (4U * i), 1U << 16);
+			uart_puts_all("[mk] smmu: forced BYPASS, S2CR now=0x");
+			uart_puthex64_all(r32(gr0 + 0xC00U + (4U * i)));
+			uart_puts_all("\r\n");
+		}
+	}
+
 	uart_puts_all("[mk] usb: probing dwc3 at 0x04e00000\r\n");
 
 	id = r32(DWC3_BASE + DWC3_GSNPSID);

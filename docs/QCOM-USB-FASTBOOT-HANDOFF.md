@@ -79,7 +79,46 @@ for both SoCs, reboot-to-fastboot, GPT scan.
 
 ---
 
-## 4. The current failure
+## 4. ROOT CAUSE FOUND (session 3): it is a HARD RESET, not a hang
+
+Everything below in §4/§4b described this as a "hang". It is not. The SoC
+**hard-resets**, and ABL says so on every subsequent boot:
+
+    PONReason HARD_RESET 1 SMPL 0 RTC 0 DC_CHG 0 USB_CHG 0 ...
+
+That single line was in the UART log the whole time and explains every symptom
+that previously made no sense:
+
+| symptom | actual explanation |
+|---|---|
+| "stall" in code that cannot stall (bounded copy loop, gap between two prints) | not a stall — the marker shows where we were when the reset landed |
+| UART always ends with exactly `ta:` | mis-framed first bytes after a deterministic reset, before the UART re-syncs. `ta:` appears NOWHERE in the image (byte-searched, not `strings`, which has a 4-char minimum) |
+| EL2 exception vectors never fire | a TZ-triggered reset is not a CPU exception |
+| `MARK-D` never prints despite a bounded loop | the SoC restarts before the loop can finish |
+| power key stops responding | the CPU is gone, not wedged |
+
+**Mechanism — the SMMU.** dwc3 sits behind `apps_smmu` (`0x0c600000`) with
+StreamID `0x100` (`iommus = <&apps_smmu 0x100 0x0>`). Read on hardware:
+
+    sCR0 = 0x00200406    CLIENTPD=0 (SMMU ENABLED)  USFCFG=1 (unmatched -> fault)
+    nSMR = 0x36 (54 entries)
+    SID 0x100 matches SMR[2],  S2CR = 0x00000001,  TYPE = 0 = TRANSLATION
+
+`TYPE=0` means our USB DMA is **translated** through context bank 1, whose page
+tables belong to ABL and do not map our BSS at ~`0x4019xxxx`. The first TRB or
+data-buffer DMA faults, the NoC error escalates, and TZ hard-resets the SoC.
+
+**Fix being tested:** force bypass for that stream only —
+`S2CR[n] = (1 << 16)` at `GR0 + 0xC00 + 4n`, read back to confirm (SMMU global
+registers are sometimes secure-only and writes can be silently dropped).
+Do **NOT** set `sCR0.CLIENTPD`; that bypasses every master on this SMMU.
+
+Note this was dismissed in session 2 on the weak grounds that event-buffer DMA
+appeared to work. One working DMA does not prove the stream is bypassed.
+
+---
+
+## 4-old. The failure as it appeared before the root cause was known
 
 Host side, every time:
 

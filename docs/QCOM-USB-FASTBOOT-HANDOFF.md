@@ -79,46 +79,42 @@ for both SoCs, reboot-to-fastboot, GPT scan.
 
 ---
 
-## 4. ROOT CAUSE FOUND (session 3): it is a HARD RESET, not a hang
+## 4. Session 3 findings — and one retracted conclusion
 
-Everything below in §4/§4b described this as a "hang". It is not. The SoC
-**hard-resets**, and ABL says so on every subsequent boot:
+**RETRACTED: "the SoC hard-resets".** ABL prints `PONReason HARD_RESET` on the
+boot after a failure, and that was mistaken for a TZ-triggered reset. It is not:
+the operator holds POWER to recover the frozen phone, and that is what ABL is
+reporting. **The phone genuinely freezes.** Do not chase a reset.
 
-    PONReason HARD_RESET 1 SMPL 0 RTC 0 DC_CHG 0 USB_CHG 0 ...
+**`ta:` is still unexplained.** It ends every capture, identically. It is NOT in
+the image — byte-searched for the exact 3-byte sequence (note `strings` has a
+4-char minimum and will not find it). Deterministic output implies a
+deterministic cause, so it is worth explaining rather than dismissing as noise.
 
-That single line was in the UART log the whole time and explains every symptom
-that previously made no sense:
+**SMMU state, measured (do not re-derive):**
 
-| symptom | actual explanation |
-|---|---|
-| "stall" in code that cannot stall (bounded copy loop, gap between two prints) | not a stall — the marker shows where we were when the reset landed |
-| UART always ends with exactly `ta:` | mis-framed first bytes after a deterministic reset, before the UART re-syncs. `ta:` appears NOWHERE in the image (byte-searched, not `strings`, which has a 4-char minimum) |
-| EL2 exception vectors never fire | a TZ-triggered reset is not a CPU exception |
-| `MARK-D` never prints despite a bounded loop | the SoC restarts before the loop can finish |
-| power key stops responding | the CPU is gone, not wedged |
+    sCR0 = 0x00200406   CLIENTPD=0 (SMMU ENABLED), USFCFG=1 (unmatched -> fault)
+    nSMR = 0x36
+    SID 0x100 -> SMR[2],  S2CR = 0x00000001  ->  TYPE=0 = TRANSLATION
 
-**Mechanism — the SMMU.** dwc3 sits behind `apps_smmu` (`0x0c600000`) with
-StreamID `0x100` (`iommus = <&apps_smmu 0x100 0x0>`). Read on hardware:
+dwc3 DMA is translated through a context bank ABL owns, not bypassed.
 
-    sCR0 = 0x00200406    CLIENTPD=0 (SMMU ENABLED)  USFCFG=1 (unmatched -> fault)
-    nSMR = 0x36 (54 entries)
-    SID 0x100 matches SMR[2],  S2CR = 0x00000001,  TYPE = 0 = TRANSLATION
+**Do NOT write S2CR.** Writing `(1<<16)` to request BYPASS reads back as
+`0x00020000` — TYPE=2 = **FAULT** — and the USB block then dies immediately
+after the SMMU dump instead of reaching device init. The write is transformed,
+not applied; SMMU global registers are frequently secure-only on Qualcomm.
+Never set `sCR0.CLIENTPD`: it bypasses every master on this SMMU.
 
-`TYPE=0` means our USB DMA is **translated** through context bank 1, whose page
-tables belong to ABL and do not map our BSS at ~`0x4019xxxx`. The first TRB or
-data-buffer DMA faults, the NoC error escalates, and TZ hard-resets the SoC.
+**Evidence AGAINST the SMMU being the fault:** event-buffer DMA works fine under
+TYPE=0, so ABL's context bank evidently maps DRAM.
 
-**Fix being tested:** force bypass for that stream only —
-`S2CR[n] = (1 << 16)` at `GR0 + 0xC00 + 4n`, read back to confirm (SMMU global
-registers are sometimes secure-only and writes can be silently dropped).
-Do **NOT** set `sCR0.CLIENTPD`; that bypasses every master on this SMMU.
-
-Note this was dismissed in session 2 on the weak grounds that event-buffer DMA
-appeared to work. One working DMA does not prove the stream is bypassed.
+**Methodology note that cost real time:** `uart-log cat` immediately after
+`fastboot boot` returns a truncated capture, which was misread as "the code
+died earlier". Always wait ~10 s before reading a slice.
 
 ---
 
-## 4-old. The failure as it appeared before the root cause was known
+## 4-old. The failure as originally characterised
 
 Host side, every time:
 

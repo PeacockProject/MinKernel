@@ -86,7 +86,25 @@ boot after a failure, and that was mistaken for a TZ-triggered reset. It is not:
 the operator holds POWER to recover the frozen phone, and that is what ABL is
 reporting. **The phone genuinely freezes.** Do not chase a reset.
 
-**`ta:` is still unexplained.** It ends every capture, identically. It is NOT in
+**FREEZE, NOT RESET — confirmed.** The device sits on the debug screen
+indefinitely; it does not reboot. The `PONReason HARD_RESET` seen on later boots
+is the operator power-cycling to recover. Three explanations for `ta:` were
+offered and all three were wrong (wedged FIFO from event-path prints;
+post-reset ABL bytes; TZ reset). Do not trust any of them.
+
+**Latest control experiment:** with every `uart_puts_all()` removed from the USB
+event path, the freeze still happens and the log now ends at **`MARK-C`** —
+i.e. on entry to the poll loop, before any event is handled. Raw bytes are:
+
+    [mk] MARK-C device started\r\r\n \r ta:
+
+and then the stream stops. `ta:` is four trailing bytes of unknown origin,
+emitted as the CPU stops. It is NOT in the image (byte-searched).
+
+So the UART is exonerated as the *cause* — removing it did not fix the freeze —
+but it is still unusable past this point.
+
+**`ta:` origin is still unexplained.** It ends every capture, identically. It is NOT in
 the image — byte-searched for the exact 3-byte sequence (note `strings` has a
 4-char minimum and will not find it). Deterministic output implies a
 deterministic cause, so it is worth explaining rather than dismissing as noise.

@@ -39,6 +39,7 @@
 #include "qcom_uart.h"
 #include "qcom_gcc.h"
 #include "qcom_fb.h"
+#include "qcom_compat.h"
 
 /* Lightweight in-flight trace.
  *
@@ -50,10 +51,99 @@
  *
  * The row shows the last step reached, so a wedge is readable off a frozen
  * screen instead of needing the code to survive long enough to print. */
+/* In-memory trace.
+ *
+ * The GENI UART wedges when the USB block is active — the log ends mid-string
+ * with garbage ("ta:") that exists nowhere in the image, i.e. an aborted
+ * transmit, after which the console is dead and the CPU carries on invisibly.
+ * poll_tx_done() is bounded so it cannot hang us, but it also cannot report
+ * anything once wedged.
+ *
+ * So: record into RAM during the USB window, print afterwards. No UART traffic
+ * at all while transfers are in flight, which also removes it as a suspect for
+ * the millisecond deadlines. */
+#define USB_TRACE_MAX 192U
+static uint32_t g_trace[USB_TRACE_MAX];
+static uint32_t g_trace_n;
+
+/* Progress marker in IMEM.
+ *
+ * The UART wedges once USB is active and the in-RAM trace is useless if we
+ * never reach the dump — which is the case, because the CPU stalls on a
+ * register access inside the poll loop and MARK-D never prints.
+ *
+ * IMEM survives a warm reset. Stamp the step here before each risky access;
+ * when the watchdog resets the phone, the NEXT boot reads it back and tells us
+ * exactly which access never returned. 0x0c125000 is qcom,msm-imem; +0x6a0 is
+ * well clear of restart_reason at +0x65c. */
+#define IMEM_MK_STEP 0x0C1256A0UL
+
+static void mark_step(uint32_t code)
+{
+	*(volatile uint32_t *)IMEM_MK_STEP = 0x4D4B0000U | (code & 0xFFFFU);
+	__asm__ volatile("dsb sy" : : : "memory");
+}
+
+uint32_t qcom_usb_last_step(void);
+
+uint32_t qcom_usb_last_step(void)
+{
+	return *(volatile uint32_t *)IMEM_MK_STEP;
+}
+
+static void trace(uint32_t tag, uint32_t val)
+{
+	if (g_trace_n + 1U < USB_TRACE_MAX) {
+		g_trace[g_trace_n++] = tag;
+		g_trace[g_trace_n++] = val;
+	}
+}
+
+void qcom_usb_dump_trace(void);
+
+void qcom_usb_dump_trace(void)
+{
+	uint32_t i;
+
+	uart_puts_all("[mk] usb: --- trace ---\r\n");
+	for (i = 0U; i + 1U < g_trace_n; i += 2U) {
+		uart_puts_all("[mk] usb:  ");
+		uart_put_hex64(g_trace[i]);
+		uart_puts_all(" ");
+		uart_put_hex64(g_trace[i + 1U]);
+		uart_puts_all("\r\n");
+	}
+	uart_puts_all("[mk] usb: --- end ---\r\n");
+}
+
+/* Show a label plus a 32-bit value on the trace row. The copy loop stalling is
+ * only possible if an address is bad, so the addresses have to be visible. */
+static void usb_step_hex(const char *what, uint32_t v)
+{
+	static const char HEXD[16] = {'0','1','2','3','4','5','6','7',
+	                              '8','9','a','b','c','d','e','f'};
+	char buf[12];
+	uint32_t i;
+
+	for (i = 0U; i < 8U; i++) {
+		buf[i] = HEXD[(v >> ((7U - i) * 4U)) & 0xFU];
+	}
+	buf[8] = '\0';
+	qcom_fb_puts_at(0U, 23U, "                        ", 0x00FFFFFFU, 0U);
+	qcom_fb_puts_at(0U, 23U, what, 0x00FFFF00U, 0U);
+	qcom_fb_puts_at(10U, 23U, buf, 0x0000FFFFU, 0U);
+}
+
 static void usb_step(const char *what)
 {
-	qcom_fb_puts_at(0U, 20U, "usb step:            ", 0x00FFFFFFU, 0U);
-	qcom_fb_puts_at(11U, 20U, what, 0x00FFFF00U, 0U);
+	pet_wdt();
+	/* Safe again: fb_flush_range() no longer issues dc civac (that was what
+	 * froze us right after SETUP — cache maintenance on Device-mapped
+	 * framebuffer memory). This writes glyphs to one text row and nothing
+	 * else, touches neither the UART nor the bus the USB block is using,
+	 * and is the only channel that still works once GENI TX wedges. */
+	qcom_fb_puts_at(0U, 22U, "usb:            ", 0x00FFFFFFU, 0U);
+	qcom_fb_puts_at(5U, 22U, what, 0x0000FF00U, 0U);
 }
 
 #define DWC3_BASE          0x04E00000UL
@@ -65,6 +155,8 @@ static void usb_step(const char *what)
 #define DWC3_GSTS          0xC118
 #define DWC3_GSNPSID       0xC120
 #define DWC3_GUSB2PHYCFG0  0xC200
+#define GUSB2PHYCFG_SUSPHY     (1U << 6)
+#define GUSB2PHYCFG_ENBLSLPM   (1U << 8)
 #define DWC3_GEVNTADRLO0   0xC400
 #define DWC3_GEVNTADRHI0   0xC404
 #define DWC3_GEVNTSIZ0     0xC408
@@ -127,7 +219,7 @@ static uint32_t g_evt_buf[EVT_BUF_BYTES / 4] __attribute__((aligned(4096)));
 static uint32_t g_evt_pos;
 /* Printing is the slowest thing here (uncached framebuffer), so cap it: a host
  * retrying enumeration generates events faster than we can draw them. */
-static uint32_t g_evt_printed;
+static uint32_t g_evt_printed __attribute__((unused));
 void qcom_usb_handle_event(uint32_t evt);
 void qcom_usb_ep0_init(void);
 
@@ -407,6 +499,11 @@ void qcom_usb_qscratch_init(void)
 	qscratch_setbits(QSCRATCH_HS_PHY_CTRL,
 	                 UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
 
+	/* Mask + clear wrapper power-event IRQs so a stale GIC config cannot
+	 * fire into our EL2 vectors (handoff §6.5). DAIF is masked too. */
+	w32(QSCRATCH_BASE + 0x5CU, 0U);                 /* PWR_EVNT_IRQ_MASK */
+	w32(QSCRATCH_BASE + 0x58U, 0xFFFFFFFFU);        /* PWR_EVNT_IRQ_STAT clear */
+
 	uart_puts_all("[mk] usb: QSCRATCH HS_PHY_CTRL=0x");
 	uart_put_hex64(r32(QSCRATCH_BASE + QSCRATCH_HS_PHY_CTRL));
 	uart_puts_all(" SS_PHY_CTRL=0x");
@@ -484,15 +581,11 @@ int qcom_usb_start_device(void)
 	reg |= DWC3_DCFG_HIGHSPEED;
 	w32(DWC3_BASE + DWC3_DCFG, reg);
 
-	/* The DTS sets snps,dis_u2_susphy_quirk and snps,dis_enblslpm_quirk, and
-	 * they matter here: with SUSPHY set the UTMI PHY suspends whenever the
-	 * bus is idle, and endpoint commands issued against a suspended PHY never
-	 * complete — CMDACT stays set forever, which is exactly the "DEPCMD
-	 * timeout" this hit. ENBLSLPM is the same story for L1. */
+	/* Initial clear; dep_cmd also clears around every command because the
+	 * core re-sets these after suspend (evt 0x30601). */
 	{
 		uint32_t phycfg = r32(DWC3_BASE + DWC3_GUSB2PHYCFG0);
-		phycfg &= ~(1U << 6);    /* SUSPHY   */
-		phycfg &= ~(1U << 8);    /* ENBLSLPM */
+		phycfg &= ~(GUSB2PHYCFG_SUSPHY | GUSB2PHYCFG_ENBLSLPM);
 		w32(DWC3_BASE + DWC3_GUSB2PHYCFG0, phycfg);
 		uart_puts_all("[mk] usb: GUSB2PHYCFG=0x");
 		uart_put_hex64(r32(DWC3_BASE + DWC3_GUSB2PHYCFG0));
@@ -529,47 +622,6 @@ int qcom_usb_start_device(void)
 	return 1;
 }
 
-/* Drain whatever the controller has posted. Returns the number of events seen.
- *
- * This is the observable milestone: with a cable in, a host issues a bus reset
- * as soon as the pull-up appears, and dwc3 posts DEVICE events for it. Seeing a
- * non-zero count proves power, clocks, PHY, core init and the event buffer are
- * all correct — everything except the gadget logic. */
-uint32_t qcom_usb_poll_events(void)
-{
-	uint32_t count;
-	uint32_t seen = 0U;
-
-	usb_step("poll");
-	count = r32(DWC3_BASE + DWC3_GEVNTCOUNT0) & DWC3_GEVNTCOUNT_MASK;
-	if (count == 0U) {
-		return 0U;
-	}
-
-	/* The controller wrote these by DMA; our cached view is stale. */
-	dma_inval(g_evt_buf, EVT_BUF_BYTES);
-
-	while (count >= 4U) {
-		uint32_t evt = g_evt_buf[g_evt_pos / 4U];
-
-		qcom_usb_handle_event(evt);
-		if (g_evt_printed < 24U) {
-			uart_puts_all("[mk] usb: evt=0x");
-			uart_put_hex64(evt);
-			uart_puts_all("\r\n");
-			g_evt_printed++;
-		}
-
-		g_evt_pos = (g_evt_pos + 4U) % EVT_BUF_BYTES;
-		count -= 4U;
-		seen++;
-	}
-
-	/* Tell the controller how much of the buffer we consumed. */
-	w32(DWC3_BASE + DWC3_GEVNTCOUNT0, seen * 4U);
-	return seen;
-}
-
 /* DSTS USBLNKST (bits 21:18). 4 = DISCONNECTED, 14 = RESET, 0 = ON. Watching
  * this change is how you tell "the host is talking to us" from "nothing is
  * plugged in", without needing the event decode to be correct first. */
@@ -577,6 +629,8 @@ uint32_t qcom_usb_link_state(void)
 {
 	return (r32(DWC3_BASE + DWC3_DSTS) >> 18) & 0xFU;
 }
+
+/* qcom_usb_poll_events is defined after EP0 state (needs g_ep0_state / TRBs). */
 
 /* ------------------------------------------------------------------------
  * EP0: endpoint commands, TRBs, and enough of the standard requests to
@@ -607,11 +661,17 @@ uint32_t qcom_usb_link_state(void)
 
 /* Transfer resource index returned by STARTTRANSFER; ENDTRANSFER needs it as a
  * handle. Without capturing it there is no way to stop an active transfer,
- * which the databook requires on USB reset (gadget.c:4155). */
+ * which the databook requires on USB reset (gadget.c:4155).
+ *
+ * EP0-OUT always returns rsc_idx 0, so zero is NOT "no transfer" — track
+ * activity with g_xfer_active. Calling ENDTRANSFER on an idle EP0 was arming
+ * SETUP into a broken endpoint (no XferComplete ever arrived). */
 static uint8_t g_rsc_idx[2];
+static uint8_t g_xfer_active[2];
 
 #define DEPCFG_EP_TYPE(n)       (((n) & 0x3U) << 1)
 #define DEPCFG_MAX_PACKET(n)    (((n) & 0x7FFU) << 3)
+#define DEPCFG_FIFO_NUMBER(n)   (((n) & 0x1FU) << 17)  /* TX FIFO for IN eps */
 #define DEPCFG_ACTION_INIT      (0U << 30)
 #define DEPCFG_ACTION_MODIFY    (2U << 30)
 #define DEPCFG_XFER_COMPLETE_EN (1U << 8)
@@ -620,10 +680,13 @@ static uint8_t g_rsc_idx[2];
 
 #define TRB_CTRL_HWO            (1U << 0)
 #define TRB_CTRL_LST            (1U << 1)
+#define TRB_CTRL_CSP            (1U << 3)   /* continue on short packet */
+#define TRB_CTRL_ISP_IMI        (1U << 10)  /* Linux always sets this on EP0 */
 #define TRB_CTRL_IOC            (1U << 11)
 #define TRB_CTRL_TRBCTL(n)      (((n) & 0x3FU) << 4)
 #define TRBCTL_CONTROL_SETUP    TRB_CTRL_TRBCTL(2)
-#define TRBCTL_CONTROL_STATUS3  TRB_CTRL_TRBCTL(4)
+#define TRBCTL_CONTROL_STATUS2  TRB_CTRL_TRBCTL(3)  /* 2-stage (no data) */
+#define TRBCTL_CONTROL_STATUS3  TRB_CTRL_TRBCTL(4)  /* 3-stage (with data) */
 #define TRBCTL_CONTROL_DATA     TRB_CTRL_TRBCTL(5)
 
 /* TRBs are read by the controller via DMA, so they must be 16-byte aligned and
@@ -636,35 +699,46 @@ typedef struct {
 } dwc3_trb_t;
 
 /* Endpoint event layout: bit0 = 0 marks an endpoint event, bits 5:1 the
- * physical endpoint, bits 9:6 the event type. */
+ * physical endpoint, bits 9:6 the event type, bits 15:12 status. */
 #define DEPEVT_XFERCOMPLETE     1U
 #define DEPEVT_XFERNOTREADY     3U
+#define DEPEVT_STATUS_BUSERR    (1U << 0)
+/* Within XferNotReady (core.h): low 2 bits of status are the control phase. */
+#define DEPEVT_STATUS_CONTROL_DATA    1U
+#define DEPEVT_STATUS_CONTROL_STATUS  2U
+#define DEPEVT_STATUS_CONTROL_PHASE(s) ((s) & 3U)
 
-/* Separate TRBs per direction. A single shared TRB was the first bug here: the
- * armed SETUP descriptor on EP0-OUT was being overwritten to queue the data
- * stage on EP0-IN, corrupting a transfer the controller still owned. */
-static dwc3_trb_t g_trb_out __attribute__((aligned(64)));
-static uint8_t g_trb_out_pad[48] __attribute__((used));
-static dwc3_trb_t g_trb_in __attribute__((aligned(64)));
-static uint8_t g_trb_in_pad[48] __attribute__((used));
+/*
+ * Linux uses ONE TRB pool for both physical ep0 and ep1 control transfers;
+ * STARTTRANSFER always points at that pool base (ep0.c:start_trans). Separate
+ * IN/OUT TRBs are legal in the databook but were still hanging on DATA for us —
+ * match Linux exactly: one TRB, reused after SETUP completes.
+ */
+static dwc3_trb_t g_ep0_trb __attribute__((aligned(64)));
+static uint8_t g_ep0_trb_pad[48] __attribute__((used));
 static uint8_t g_setup_buf[64] __attribute__((aligned(64)));
 static uint8_t g_ep0_data[256] __attribute__((aligned(64)));
 
-/* Control transfers are three stages and the status stage direction depends on
- * whether there was data:
+/* Control-transfer state machine, matching Linux ep0.c programming model:
  *
- *   GET_DESCRIPTOR (data IN)  : SETUP -> DATA(IN, ep1) -> STATUS(OUT, ep0)
- *   SET_ADDRESS    (no data)  : SETUP ->                  STATUS(IN,  ep1)
+ *   DATA phase  — started immediately after SETUP (never wait for XferNotReady
+ *                 DATA; back-to-back SETUPs never generate that event).
+ *   STATUS phase — started only on XferNotReady(STATUS). Guessing the status
+ *                 stage from the request type was the #1 remaining bug.
  *
- * Skipping the status stage is what produced EPROTO (-71) on the host: it saw
- * the data but never got the handshake that ends the transfer. */
-#define EP0_WAIT_SETUP   0U
-#define EP0_DATA_IN      1U
-#define EP0_STATUS_OUT   2U
-#define EP0_STATUS_IN    3U
+ *   GET_DESCRIPTOR : SETUP -> DATA(IN,ep1) -> [XNR STATUS] -> STATUS(OUT,ep0)
+ *   SET_ADDRESS    : SETUP ->                 [XNR STATUS] -> STATUS(IN, ep1)
+ */
+#define EP0_WAIT_SETUP          0U
+#define EP0_DATA_IN             1U
+#define EP0_WAIT_NRDY_STATUS    2U  /* data done / 2-stage: wait for XNR STATUS */
+#define EP0_STATUS_OUT          3U
+#define EP0_STATUS_IN           4U
 
 static uint32_t g_ep0_state;
 static uint8_t g_pending_addr;
+static uint8_t g_three_stage;   /* 1 if SETUP had a data stage */
+static uint8_t g_ep0_expect_in; /* 1 if data stage is IN (device->host) */
 
 /* USB device descriptor. VID/PID are Google's fastboot pair so the host-side
  * fastboot tool recognises us without extra udev rules. */
@@ -687,21 +761,38 @@ static const uint8_t CFG_DESC[32] = {
 	7, 5, 0x01, 2, 0x00, 0x02, 0
 };
 
+static void ep0_end_transfer(uint32_t ep);
+
+/* SUSPHY/ENBLSLPM: see GUSB2PHYCFG_* at top — cleared around every DEPCMD. */
+
 static int dep_cmd(uint32_t ep, uint32_t cmd, uint32_t p0, uint32_t p1,
                    uint32_t p2)
 {
 	uint32_t i;
+	uint32_t phycfg;
+	uint32_t reg;
+	uint32_t st;
+
+	/* Linux gadget.c:325–350 / DWC3 3.30a §3.2.2: SUSPHY or ENBLSLPM set
+	 * means endpoint commands never complete. After bus suspend the core
+	 * re-sets them; DTS has dis_*_quirk so we leave them permanently clear
+	 * rather than restore. */
+	phycfg = r32(DWC3_BASE + DWC3_GUSB2PHYCFG0);
+	if ((phycfg & (GUSB2PHYCFG_SUSPHY | GUSB2PHYCFG_ENBLSLPM)) != 0U) {
+		w32(DWC3_BASE + DWC3_GUSB2PHYCFG0,
+		    phycfg & ~(GUSB2PHYCFG_SUSPHY | GUSB2PHYCFG_ENBLSLPM));
+	}
 
 	w32(DWC3_BASE + DWC3_DEP_BASE(ep) + DEPCMDPAR2, p2);
 	w32(DWC3_BASE + DWC3_DEP_BASE(ep) + DEPCMDPAR1, p1);
 	w32(DWC3_BASE + DWC3_DEP_BASE(ep) + DEPCMDPAR0, p0);
-	usb_step("depcmd");
 	w32(DWC3_BASE + DWC3_DEP_BASE(ep) + DEPCMD, cmd | DEPCMD_CMDACT);
+	mark_step(0x31U);
 
-	for (i = 0U; i < 200000U; i++) {
-		uint32_t reg = r32(DWC3_BASE + DWC3_DEP_BASE(ep) + DEPCMD);
+	for (i = 0U; i < 5000U; i++) {
+		reg = r32(DWC3_BASE + DWC3_DEP_BASE(ep) + DEPCMD);
 		if ((reg & DEPCMD_CMDACT) == 0U) {
-			uint32_t st = DEPCMD_STATUS(reg);
+			st = DEPCMD_STATUS(reg);
 			if (st != 0U) {
 				uart_puts_all("[mk] usb: DEPCMD err st=0x");
 				uart_put_hex64(st);
@@ -713,9 +804,7 @@ static int dep_cmd(uint32_t ep, uint32_t cmd, uint32_t p0, uint32_t p1,
 			return 1;
 		}
 	}
-	uart_puts_all("[mk] usb: DEPCMD timeout ep=0x");
-	uart_put_hex64(ep);
-	uart_puts_all("\r\n");
+	trace(0x05U, (ep << 16) | (cmd & 0xFFU));
 	return 0;
 }
 
@@ -725,31 +814,42 @@ static void queue_trb(uint32_t ep, dwc3_trb_t *trb, const void *buf,
 	trb->bpl = (uint32_t)((uint64_t)(uintptr_t)buf);
 	trb->bph = (uint32_t)(((uint64_t)(uintptr_t)buf) >> 32);
 	trb->size = len;
-	trb->ctrl = trbctl | TRB_CTRL_HWO | TRB_CTRL_LST | TRB_CTRL_IOC;
-	/* The controller reads this by DMA: it must be in memory, not in our
-	 * cache. This omission is what hung the CPU. */
+	/* Match dwc3_ep0_prepare_one_trb: HWO|ISP_IMI|IOC|LST. */
+	trb->ctrl = trbctl | TRB_CTRL_HWO | TRB_CTRL_ISP_IMI |
+	            TRB_CTRL_LST | TRB_CTRL_IOC;
 	dma_clean(trb, sizeof(*trb));
 	if (len != 0U) {
 		dma_clean(buf, len);
 	}
 
-	usb_step("starttx");
+	/* Never STARTTRANSFER over a live transfer on this ep. */
+	if (ep < 2U && g_xfer_active[ep] != 0U) {
+		ep0_end_transfer(ep);
+	}
+
 	if (dep_cmd(ep, DEPCMD_STARTTRANSFER,
 	            (uint32_t)(((uint64_t)(uintptr_t)trb) >> 32),
 	            (uint32_t)((uint64_t)(uintptr_t)trb), 0U) && ep < 2U) {
 		g_rsc_idx[ep] = (uint8_t)DEPCMD_GET_RSC_IDX(
 			r32(DWC3_BASE + DWC3_DEP_BASE(ep) + DEPCMD));
+		g_xfer_active[ep] = 1U;
+	} else if (ep < 2U) {
+		g_xfer_active[ep] = 0U;
+		uart_puts_all("[mk] usb: STARTTRANSFER failed ep=");
+		uart_put_hex64(ep);
+		uart_puts_all("\r\n");
 	}
 }
 
 static void ep0_end_transfer(uint32_t ep)
 {
-	if (ep >= 2U || g_rsc_idx[ep] == 0U) {
+	if (ep >= 2U || g_xfer_active[ep] == 0U) {
 		return;
 	}
 	(void)dep_cmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM |
 	              DEPCMD_PARAM((uint32_t)g_rsc_idx[ep]), 0U, 0U, 0U);
 	g_rsc_idx[ep] = 0U;
+	g_xfer_active[ep] = 0U;
 }
 
 static void ep0_out_start(void)
@@ -760,17 +860,64 @@ static void ep0_out_start(void)
 	 * returns NO_RESOURCE. */
 	ep0_end_transfer(0U);
 	g_ep0_state = EP0_WAIT_SETUP;
-	queue_trb(0U, &g_trb_out, g_setup_buf, 8U, TRBCTL_CONTROL_SETUP);
+	g_three_stage = 0U;
+	g_ep0_expect_in = 0U;
+	/* Separate setup buffer — self-referential TRB (Linux style) left
+	 * bpl/bph as the TRB address after "complete" on this silicon
+	 * (usb9 saw setup pkt=40 e0 19 40 = &g_trb_out). */
+	queue_trb(0U, &g_ep0_trb, g_setup_buf, 8U, TRBCTL_CONTROL_SETUP);
+}
+
+/* Issue the status-stage TRB. Direction and TRB type come from the SETUP that
+ * started this transfer — not from guessing at XferNotReady time. */
+static void ep0_do_control_status(void)
+{
+	uint32_t trbctl = g_three_stage ? TRBCTL_CONTROL_STATUS3
+	                                : TRBCTL_CONTROL_STATUS2;
+
+	usb_step("status");
+	if (g_three_stage && g_ep0_expect_in) {
+		/* Data was IN → status is OUT on ep0. */
+		g_ep0_state = EP0_STATUS_OUT;
+		queue_trb(0U, &g_ep0_trb, g_ep0_data, 0U, trbctl);
+	} else {
+		/* 2-stage, or 3-stage data OUT → status is IN on ep1. */
+		g_ep0_state = EP0_STATUS_IN;
+		queue_trb(1U, &g_ep0_trb, g_ep0_data, 0U, trbctl);
+	}
 }
 
 static void ep0_handle_setup(void)
 {
+	uint8_t bmreq = g_setup_buf[0];
 	uint8_t breq  = g_setup_buf[1];
 	uint16_t wval = (uint16_t)(g_setup_buf[2] | (g_setup_buf[3] << 8));
 	uint16_t wlen = (uint16_t)(g_setup_buf[6] | (g_setup_buf[7] << 8));
 	const uint8_t *src = 0;
 	uint32_t len = 0U;
+	uint32_t i;
 
+	/*
+	 * CRITICAL PATH: do not call uart between parse and STARTTRANSFER.
+	 * Host control deadlines are ms-scale; GENI TX can also wedge if we
+	 * keep issuing M_CMDs while the USB block is thrashing the bus.
+	 * (Hang after "hsetup" was either SUSPHY CMDACT or UART-on-the-path.)
+	 */
+	if (wlen == 0U) {
+		g_three_stage = 0U;
+		g_ep0_expect_in = 0U;
+	} else {
+		g_three_stage = 1U;
+		g_ep0_expect_in = (bmreq & 0x80U) != 0U ? 1U : 0U;
+	}
+
+	usb_step("s3-parsed");
+	trace(0x02U, (uint32_t)g_setup_buf[0] | ((uint32_t)g_setup_buf[1] << 8) |
+	             ((uint32_t)g_setup_buf[2] << 16) | ((uint32_t)g_setup_buf[3] << 24));
+	trace(0x03U, (uint32_t)g_setup_buf[4] | ((uint32_t)g_setup_buf[5] << 8) |
+	             ((uint32_t)g_setup_buf[6] << 16) | ((uint32_t)g_setup_buf[7] << 24));
+
+	usb_step("s4-traced");
 	if (breq == 6U) {                       /* GET_DESCRIPTOR */
 		uint8_t type = (uint8_t)(wval >> 8);
 		if (type == 1U) {
@@ -784,22 +931,28 @@ static void ep0_handle_setup(void)
 		g_pending_addr = (uint8_t)(wval & 0x7FU);
 	}
 
-	if (src != 0 && wlen != 0U) {
-		uint32_t i;
+	if (g_three_stage != 0U && src != 0 && g_ep0_expect_in != 0U) {
 		if (len > wlen) {
 			len = wlen;
 		}
+		usb_step_hex("len", len);
+		usb_step_hex("src", (uint32_t)(uint64_t)(uintptr_t)src);
+		usb_step_hex("dst", (uint32_t)(uint64_t)(uintptr_t)g_ep0_data);
+		usb_step("s5-copying");
 		for (i = 0U; i < len; i++) {
 			g_ep0_data[i] = src[i];
 		}
+		usb_step("s6-copied");
 		g_ep0_state = EP0_DATA_IN;
-		queue_trb(1U, &g_trb_in, g_ep0_data, len, TRBCTL_CONTROL_DATA);
+		usb_step("data-arm");
+		/* Same TRB slot Linux uses; STARTTRANSFER on physical ep1. */
+		queue_trb(1U, &g_ep0_trb, g_ep0_data, len, TRBCTL_CONTROL_DATA);
+		uart_puts_all("[mk] usb: DATA ok\r\n");
 		return;
 	}
 
-	/* No data stage: the status handshake is IN. */
-	g_ep0_state = EP0_STATUS_IN;
-	queue_trb(1U, &g_trb_in, g_ep0_data, 0U, TRBCTL_CONTROL_STATUS3);
+	g_ep0_state = EP0_WAIT_NRDY_STATUS;
+	uart_puts_all("[mk] usb: wait ST\r\n");
 }
 
 /* full != 0 is the one-time bring-up: start a new configuration, configure and
@@ -822,28 +975,51 @@ void qcom_usb_ep0_init(void)
 
 void qcom_usb_ep0_init_full(int full)
 {
-	uint32_t p0 = DEPCFG_EP_TYPE(0U) | DEPCFG_MAX_PACKET(64U) |
-	              DEPCFG_ACTION_INIT;
+	uint32_t action = full ? DEPCFG_ACTION_INIT : DEPCFG_ACTION_MODIFY;
+	/* OUT (ep0): no FIFO number. IN (ep1): TX FIFO 0 (number>>1). */
+	uint32_t p0_out = DEPCFG_EP_TYPE(0U) | DEPCFG_MAX_PACKET(64U) | action;
+	uint32_t p0_in = p0_out | DEPCFG_FIFO_NUMBER(0U);
+	uint32_t p1 = DEPCFG_XFER_COMPLETE_EN | DEPCFG_XFER_NOT_READY_EN;
 
-	(void)dep_cmd(0U, DEPCMD_DEPSTARTCFG, 0U, 0U, 0U);
+	if (full) {
+		/* DEPSTARTCFG once, resource index 0 in DEPCMD[31:16] (param). */
+		(void)dep_cmd(0U, DEPCMD_DEPSTARTCFG | DEPCMD_PARAM(0U),
+		              0U, 0U, 0U);
+	}
 
-	(void)dep_cmd(0U, DEPCMD_SETEPCONFIG, p0,
-	              DEPCFG_XFER_COMPLETE_EN | DEPCFG_XFER_NOT_READY_EN |
-	              DEPCFG_EP_NUMBER(0U), 0U);
-	(void)dep_cmd(1U, DEPCMD_SETEPCONFIG, p0,
-	              DEPCFG_XFER_COMPLETE_EN | DEPCFG_XFER_NOT_READY_EN |
-	              DEPCFG_EP_NUMBER(1U), 0U);
+	(void)dep_cmd(0U, DEPCMD_SETEPCONFIG, p0_out, p1 | DEPCFG_EP_NUMBER(0U), 0U);
+	(void)dep_cmd(1U, DEPCMD_SETEPCONFIG, p0_in, p1 | DEPCFG_EP_NUMBER(1U), 0U);
 
-	(void)dep_cmd(0U, DEPCMD_SETTRANSFRESOURCE, 1U, 0U, 0U);
-	(void)dep_cmd(1U, DEPCMD_SETTRANSFRESOURCE, 1U, 0U, 0U);
+	if (full) {
+		(void)dep_cmd(0U, DEPCMD_SETTRANSFRESOURCE, 1U, 0U, 0U);
+		(void)dep_cmd(1U, DEPCMD_SETTRANSFRESOURCE, 1U, 0U, 0U);
 
-	/* Endpoints do nothing until they are enabled here. Without DALEPENA the
-	 * armed SETUP TRB never completes and no endpoint event is ever posted —
-	 * which is exactly what the log showed: device events only, forever. */
-	w32(DWC3_BASE + DWC3_DALEPENA, (1U << 0) | (1U << 1));
+		/* Endpoints do nothing until they are enabled here. Without
+		 * DALEPENA the armed SETUP TRB never completes. */
+		w32(DWC3_BASE + DWC3_DALEPENA, (1U << 0) | (1U << 1));
 
+		ep0_out_start();
+		uart_puts_all("[mk] usb: EP0 armed\r\n");
+	} else {
+		uart_puts_all("[mk] usb: EP0 modify (connect-done)\r\n");
+	}
+}
+
+static void ep0_complete_status(void)
+{
+	/* SET_ADDRESS takes effect only after the status stage completes —
+	 * applying it earlier makes the host's status transaction miss. */
+	if (g_pending_addr != 0U) {
+		uint32_t reg = r32(DWC3_BASE + DWC3_DCFG);
+		reg &= ~DWC3_DCFG_DEVADDR_MASK;
+		reg |= ((uint32_t)g_pending_addr) << 3;
+		w32(DWC3_BASE + DWC3_DCFG, reg);
+		uart_puts_all("[mk] usb: addr set to ");
+		uart_put_hex64(g_pending_addr);
+		uart_puts_all("\r\n");
+		g_pending_addr = 0U;
+	}
 	ep0_out_start();
-	uart_puts_all("[mk] usb: EP0 armed\r\n");
 }
 
 void qcom_usb_handle_event(uint32_t evt)
@@ -853,16 +1029,34 @@ void qcom_usb_handle_event(uint32_t evt)
 
 		usb_step("devevt");
 		if (type == 1U) {               /* USB RESET */
-			/* Clear the address and re-arm SETUP. No endpoint
-			 * configuration at all — gadget.c:4100 does none. */
+			/* Always rebuild SETUP after bus reset. Do NOT clear
+			 * g_xfer_active before ep0_out_start — that skips
+			 * ENDTRANSFER and the following STARTTRANSFER fails
+			 * with CmdErr status 1 (usb8 log). */
 			w32(DWC3_BASE + DWC3_DCFG,
 			    r32(DWC3_BASE + DWC3_DCFG) & ~DWC3_DCFG_DEVADDR_MASK);
 			g_pending_addr = 0U;
 			usb_step("reset");
-			ep0_out_start();
+			ep0_end_transfer(1U);
+			ep0_out_start();   /* ends ep0 if active, then arms SETUP */
+			uart_puts_all("[mk] usb: after reset xfer0=");
+			uart_put_hex64(g_xfer_active[0]);
+			uart_puts_all(" trbctrl=0x");
+			uart_put_hex64(g_ep0_trb.ctrl);
+			uart_puts_all("\r\n");
 		} else if (type == 2U) {        /* CONNECT DONE */
 			usb_step("conndone");
-			qcom_usb_ep0_init_full(0);
+			/* Only re-arm if SETUP is not live (HWO still set). */
+			dma_inval(&g_ep0_trb, sizeof(g_ep0_trb));
+			if (g_xfer_active[0] == 0U ||
+			    (g_ep0_trb.ctrl & TRB_CTRL_HWO) == 0U) {
+				ep0_out_start();
+			}
+			uart_puts_all("[mk] usb: conndone xfer0=");
+			uart_put_hex64(g_xfer_active[0]);
+			uart_puts_all(" trbctrl=0x");
+			uart_put_hex64(g_ep0_trb.ctrl);
+			uart_puts_all("\r\n");
 		}
 		return;
 	}
@@ -870,48 +1064,104 @@ void qcom_usb_handle_event(uint32_t evt)
 	{
 		uint32_t ep = (evt >> 1) & 0x1FU;
 		uint32_t type = (evt >> 6) & 0xFU;
+		uint32_t status = (evt >> 12) & 0xFU;
 
-		/* status bits 15:12; bit 0 = BUSERR is the controller reporting
-		 * that OUR TRB pointed somewhere it could not reach. */
-		if (((evt >> 12) & 0x1U) != 0U) {
+		/* BUSERR is only meaningful on XferComplete / XferInProgress.
+		 * On XferNotReady the low status bits are the control phase
+		 * (DATA=1, STATUS=2) — do not confuse them with BUSERR. */
+		if (type == DEPEVT_XFERCOMPLETE &&
+		    (status & DEPEVT_STATUS_BUSERR) != 0U) {
 			uart_puts_all("[mk] usb: BUSERR on ep=0x");
 			uart_put_hex64(ep);
 			uart_puts_all("\r\n");
 		}
+
+		/* ---- XferNotReady: drive the status stage (ep0.c:1141) ---- */
+		if (type == DEPEVT_XFERNOTREADY) {
+			uint32_t phase = DEPEVT_STATUS_CONTROL_PHASE(status);
+
+			if (phase == DEPEVT_STATUS_CONTROL_STATUS) {
+				if (g_ep0_state == EP0_WAIT_NRDY_STATUS) {
+					usb_step("xnr-st");
+					ep0_do_control_status();
+				}
+				/* Spurious STATUS XNR while still in DATA is
+				 * ignored — same as Linux ep0_next_event gate. */
+			}
+			/* XferNotReady(DATA): ignore; we start DATA ourselves. */
+			return;
+		}
+
 		if (type != DEPEVT_XFERCOMPLETE) {
 			return;
 		}
 
+		/* XferComplete retires the active transfer on this physical ep. */
+		if (ep < 2U) {
+			g_xfer_active[ep] = 0U;
+			g_rsc_idx[ep] = 0U;
+		}
+
 		if (ep == 0U) {
 			if (g_ep0_state == EP0_WAIT_SETUP) {
-				usb_step("setup");
+				usb_step("s1-pre-inval");
 				dma_inval(g_setup_buf, 8U);
+				usb_step("s2-inval-ok");
+				/* Handle immediately — log only after DATA is armed. */
 				ep0_handle_setup();
-			} else {
-				/* status OUT finished — transfer done. */
-				ep0_out_start();
+			} else if (g_ep0_state == EP0_STATUS_OUT) {
+				usb_step("st-done");
+				ep0_complete_status();
 			}
 		} else if (ep == 1U) {
 			if (g_ep0_state == EP0_DATA_IN) {
-				/* Data sent; the host now expects an OUT
-				 * handshake to close the transfer. */
-				g_ep0_state = EP0_STATUS_OUT;
-				queue_trb(0U, &g_trb_out, g_ep0_data, 0U,
-				          TRBCTL_CONTROL_STATUS3);
-			} else {
-				/* Status IN done. SET_ADDRESS is applied only
-				 * now: writing DCFG earlier means the host's
-				 * status transaction goes to the wrong address. */
-				if (g_pending_addr != 0U) {
-					uint32_t reg = r32(DWC3_BASE + DWC3_DCFG);
-					reg &= ~DWC3_DCFG_DEVADDR_MASK;
-					reg |= ((uint32_t)g_pending_addr) << 3;
-					w32(DWC3_BASE + DWC3_DCFG, reg);
-					uart_puts_all("[mk] usb: addr set\r\n");
-					g_pending_addr = 0U;
-				}
-				ep0_out_start();
+				/* Data complete → wait for XferNotReady(STATUS).
+				 * Do NOT queue the status TRB here. */
+				g_ep0_state = EP0_WAIT_NRDY_STATUS;
+				usb_step("wstatus");
+			} else if (g_ep0_state == EP0_STATUS_IN) {
+				usb_step("st-done");
+				ep0_complete_status();
 			}
 		}
 	}
+}
+
+/* Drain controller events + SETUP TRB poll fallback. Defined here so it can
+ * see EP0 state/TRBs (those live above). */
+uint32_t qcom_usb_poll_events(void)
+{
+	uint32_t count;
+	uint32_t seen = 0U;
+
+	pet_wdt();
+	mark_step(0x10U);
+	count = r32(DWC3_BASE + DWC3_GEVNTCOUNT0) & DWC3_GEVNTCOUNT_MASK;
+	mark_step(0x11U);
+	if (count != 0U) {
+		usb_step("poll");
+		dma_inval(g_evt_buf, EVT_BUF_BYTES);
+
+		while (count >= 4U) {
+			uint32_t evt = g_evt_buf[g_evt_pos / 4U];
+
+			trace(0x01U, evt);
+			mark_step(0x20U);
+			qcom_usb_handle_event(evt);
+			mark_step(0x21U);
+
+			g_evt_pos = (g_evt_pos + 4U) % EVT_BUF_BYTES;
+			count -= 4U;
+			seen++;
+		}
+		w32(DWC3_BASE + DWC3_GEVNTCOUNT0, seen * 4U);
+	}
+
+	/*
+	 * Do NOT invent SETUP from a cleared HWO bit. That raced the real
+	 * XferComplete (usb16: "SETUP via TRB poll" → wait ST, then evt 0xc040
+	 * ignored because state was already wrong). Real SETUPs arrive as
+	 * DEPEVT_XFERCOMPLETE on ep0.
+	 */
+	return seen;
 }

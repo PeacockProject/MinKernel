@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""uart-log — background UART capture with live log + offset-based slices.
+
+Always-on live stream:
+  /tmp/uart-live.log          raw bytes from the serial port (append-only)
+  /tmp/uart-live.log         (same path; human-friendly alias target)
+
+Workflow for a flash/boot experiment without re-reading history:
+
+  uart-log start              # start daemon (idempotent)
+  uart-log mark flash1        # remember current end-of-log as a mark
+  fastboot flash boot ... && fastboot reboot
+  sleep 8
+  uart-log export flash1      # write ONLY bytes since the mark → /tmp/uart-flash1-….log
+  uart-log cat flash1         # print that slice to stdout
+  uart-log follow             # tail -F the live log (Ctrl-C to stop)
+
+State lives under /tmp/uart-log/ so multiple agents and a human can share it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+STATE_DIR = Path("/tmp/uart-log")
+PID_FILE = STATE_DIR / "daemon.pid"
+STATUS_FILE = STATE_DIR / "status"
+LIVE_LOG = Path("/tmp/uart-live.log")          # primary live log (user-visible)
+LIVE_LOG_ALIAS = STATE_DIR / "live.log"       # symlink → LIVE_LOG
+MARKS_DIR = STATE_DIR / "marks"
+SLICES_DIR = Path("/tmp")                     # exported slices land here
+DEFAULT_DEVICE = "/dev/ttyUSB0"
+DEFAULT_BAUD = 115200
+
+
+def ensure_dirs() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    MARKS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def log_size() -> int:
+    try:
+        return LIVE_LOG.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def read_pid() -> int | None:
+    try:
+        pid = int(PID_FILE.read_text().strip())
+    except (FileNotFoundError, ValueError):
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    return pid
+
+
+def write_status(text: str) -> None:
+    ensure_dirs()
+    STATUS_FILE.write_text(text + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Daemon
+# ---------------------------------------------------------------------------
+
+def configure_tty(device: str, baud: int) -> None:
+    """Best-effort stty; pyserial also sets the termios, this helps raw mode."""
+    # clocal: ignore modem control (USB-TTL has none)
+    # -crtscts: no hardware flow control (or writes block forever)
+    os.system(
+        f"stty -F {device} {baud} cs8 -cstopb -parenb raw -echo clocal -crtscts "
+        f"2>/dev/null"
+    )
+
+
+def daemon_main(device: str, baud: int) -> None:
+    ensure_dirs()
+    # Point the alias at the live log so everything is discoverable under STATE_DIR.
+    try:
+        if LIVE_LOG_ALIAS.is_symlink() or LIVE_LOG_ALIAS.exists():
+            LIVE_LOG_ALIAS.unlink()
+        LIVE_LOG_ALIAS.symlink_to(LIVE_LOG)
+    except OSError:
+        pass
+
+    configure_tty(device, baud)
+
+    # Prefer pyserial if present; fall back to raw os.open + termios-ish reads.
+    ser = None
+    fd = None
+    try:
+        import serial  # type: ignore
+
+        ser = serial.Serial(device, baud, timeout=0.2)
+        ser.reset_input_buffer()
+    except Exception:
+        fd = os.open(device, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+
+    PID_FILE.write_text(str(os.getpid()) + "\n")
+    write_status(
+        f"running pid={os.getpid()} device={device} baud={baud} "
+        f"live={LIVE_LOG} size={log_size()}"
+    )
+
+    # Append-only; create if missing. line-buffering is wrong for binary UART
+    # noise mixed with text, so unbuffered binary.
+    out = open(LIVE_LOG, "ab", buffering=0)
+
+    # Banner so a human watching `follow` can see the daemon (re)start.
+    banner = (
+        f"\n--- uart-log daemon start pid={os.getpid()} "
+        f"device={device} baud={baud} ts={time.strftime('%Y-%m-%dT%H:%M:%S')} ---\n"
+    ).encode()
+    out.write(banner)
+    write_status(
+        f"running pid={os.getpid()} device={device} baud={baud} "
+        f"live={LIVE_LOG} size={log_size()}"
+    )
+
+    try:
+        while True:
+            data = b""
+            if ser is not None:
+                try:
+                    data = ser.read(4096)
+                except Exception as exc:
+                    write_status(f"error read: {exc!r}; reopening in 1s")
+                    time.sleep(1.0)
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+                    try:
+                        configure_tty(device, baud)
+                        import serial  # type: ignore
+
+                        ser = serial.Serial(device, baud, timeout=0.2)
+                        write_status(
+                            f"running pid={os.getpid()} device={device} "
+                            f"baud={baud} live={LIVE_LOG} size={log_size()} (reopened)"
+                        )
+                    except Exception as exc2:
+                        write_status(f"reopen failed: {exc2!r}")
+                        time.sleep(1.0)
+                    continue
+            else:
+                try:
+                    data = os.read(fd, 4096)
+                except BlockingIOError:
+                    data = b""
+                except OSError as exc:
+                    write_status(f"error read: {exc!r}; sleeping")
+                    time.sleep(1.0)
+                    continue
+
+            if data:
+                out.write(data)
+                # cheap status touch so `status` shows growth without scanning
+                if (log_size() & 0xFFF) < len(data):  # roughly every 4 KiB
+                    write_status(
+                        f"running pid={os.getpid()} device={device} baud={baud} "
+                        f"live={LIVE_LOG} size={log_size()}"
+                    )
+            else:
+                time.sleep(0.05)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            out.close()
+        except Exception:
+            pass
+        if ser is not None:
+            try:
+                ser.close()
+            except Exception:
+                pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        try:
+            PID_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        write_status("stopped")
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    ensure_dirs()
+    existing = read_pid()
+    if existing is not None:
+        print(f"already running pid={existing} live={LIVE_LOG} size={log_size()}")
+        return 0
+
+    device = args.device
+    baud = args.baud
+    if not os.path.exists(device):
+        print(f"error: {device} does not exist", file=sys.stderr)
+        return 1
+
+    # Double-fork daemonize so we detach from the calling TTY/session.
+    if os.fork() > 0:
+        # parent: wait briefly for pid file
+        for _ in range(50):
+            if read_pid() is not None:
+                break
+            time.sleep(0.05)
+        pid = read_pid()
+        if pid is None:
+            print("error: daemon failed to start", file=sys.stderr)
+            return 1
+        print(f"started pid={pid} device={device} baud={baud}")
+        print(f"live log: {LIVE_LOG}")
+        return 0
+
+    os.setsid()
+    if os.fork() > 0:
+        os._exit(0)
+
+    # child: rebind stdio to /dev/null so nothing holds a terminal
+    devnull = os.open("/dev/null", os.O_RDWR)
+    os.dup2(devnull, 0)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    try:
+        os.close(devnull)
+    except OSError:
+        pass
+
+    # own working dir so we don't pin a mount
+    os.chdir("/")
+    daemon_main(device, baud)
+    os._exit(0)
+
+
+def cmd_stop(_args: argparse.Namespace) -> int:
+    pid = read_pid()
+    if pid is None:
+        print("not running")
+        # clean stale pid file
+        try:
+            PID_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        return 0
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(50):
+        if read_pid() is None:
+            break
+        time.sleep(0.05)
+    if read_pid() is not None:
+        os.kill(pid, signal.SIGKILL)
+        time.sleep(0.1)
+    print(f"stopped pid={pid}")
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    pid = read_pid()
+    size = log_size()
+    print(f"daemon: {'running pid=' + str(pid) if pid else 'stopped'}")
+    print(f"live:   {LIVE_LOG} ({size} bytes)")
+    if STATUS_FILE.exists():
+        print(f"status: {STATUS_FILE.read_text().strip()}")
+    marks = sorted(MARKS_DIR.glob("*")) if MARKS_DIR.exists() else []
+    if marks:
+        print("marks:")
+        for m in marks:
+            try:
+                off = int(m.read_text().strip().split()[0])
+            except (ValueError, IndexError):
+                off = -1
+            print(f"  {m.name}: offset={off}  pending={max(0, size - off)} bytes")
+    else:
+        print("marks:  (none)")
+    return 0
+
+
+def cmd_mark(args: argparse.Namespace) -> int:
+    ensure_dirs()
+    name = args.name
+    # sanitize: marks are filenames
+    if not name or "/" in name or name in (".", ".."):
+        print("error: bad mark name", file=sys.stderr)
+        return 1
+    off = log_size()
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+    (MARKS_DIR / name).write_text(f"{off} {ts}\n")
+    print(f"mark '{name}' at offset {off} ({ts})")
+    print(f"live: {LIVE_LOG}")
+    return 0
+
+
+def _mark_offset(name: str) -> int:
+    path = MARKS_DIR / name
+    if not path.exists():
+        raise FileNotFoundError(name)
+    return int(path.read_text().strip().split()[0])
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    """Write live.log[mark:] to a new file under /tmp and print its path."""
+    ensure_dirs()
+    name = args.name
+    try:
+        off = _mark_offset(name)
+    except FileNotFoundError:
+        print(f"error: no mark named '{name}' (run: uart-log mark {name})",
+              file=sys.stderr)
+        return 1
+
+    size = log_size()
+    if off > size:
+        # log was truncated/rotated
+        off = 0
+
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    out_path = SLICES_DIR / f"uart-{name}-{ts}.log"
+    # also keep a stable "latest" path for this mark name
+    latest_path = SLICES_DIR / f"uart-{name}-latest.log"
+
+    with open(LIVE_LOG, "rb") as src, open(out_path, "wb") as dst:
+        src.seek(off)
+        while True:
+            chunk = src.read(1 << 20)
+            if not chunk:
+                break
+            dst.write(chunk)
+
+    # stable latest copy (overwrite)
+    try:
+        latest_path.write_bytes(out_path.read_bytes())
+    except OSError:
+        pass
+
+    n = size - off
+    print(out_path)
+    print(f"# {n} bytes since mark '{name}' (offset {off} → {size})",
+          file=sys.stderr)
+    print(f"# also: {latest_path}", file=sys.stderr)
+    return 0
+
+
+def cmd_cat(args: argparse.Namespace) -> int:
+    """Print the slice for a mark to stdout (binary-safe)."""
+    try:
+        off = _mark_offset(args.name)
+    except FileNotFoundError:
+        print(f"error: no mark named '{args.name}'", file=sys.stderr)
+        return 1
+    size = log_size()
+    if off > size:
+        off = 0
+    with open(LIVE_LOG, "rb") as src:
+        src.seek(off)
+        while True:
+            chunk = src.read(1 << 16)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
+    return 0
+
+
+def cmd_follow(_args: argparse.Namespace) -> int:
+    """tail -F style follow of the live log (for a human terminal)."""
+    ensure_dirs()
+    # create empty live log so tail has something to open
+    if not LIVE_LOG.exists():
+        LIVE_LOG.touch()
+    # exec tail so the user gets normal Ctrl-C behaviour
+    os.execvp("tail", ["tail", "-n", "+1", "-F", str(LIVE_LOG)])
+    return 1
+
+
+def cmd_clear(_args: argparse.Namespace) -> int:
+    """Truncate the live log and drop marks. Daemon keeps running."""
+    ensure_dirs()
+    with open(LIVE_LOG, "wb"):
+        pass
+    for m in MARKS_DIR.glob("*"):
+        try:
+            m.unlink()
+        except OSError:
+            pass
+    write_status(
+        f"running pid={read_pid()} live={LIVE_LOG} size=0 (cleared)"
+    )
+    print(f"cleared {LIVE_LOG}; marks removed")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="uart-log",
+        description="Background UART capture with live log + mark/export slices",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("start", help="start the capture daemon")
+    sp.add_argument("-d", "--device", default=DEFAULT_DEVICE)
+    sp.add_argument("-b", "--baud", type=int, default=DEFAULT_BAUD)
+    sp.set_defaults(func=cmd_start)
+
+    sp = sub.add_parser("stop", help="stop the capture daemon")
+    sp.set_defaults(func=cmd_stop)
+
+    sp = sub.add_parser("status", help="daemon + marks status")
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("mark", help="mark current end of live log as capture start")
+    sp.add_argument("name", help="mark name (e.g. flash1, boot)")
+    sp.set_defaults(func=cmd_mark)
+
+    sp = sub.add_parser(
+        "export",
+        help="write bytes since mark to /tmp/uart-<name>-<ts>.log (prints path)",
+    )
+    sp.add_argument("name")
+    sp.set_defaults(func=cmd_export)
+
+    sp = sub.add_parser("cat", help="print bytes since mark to stdout")
+    sp.add_argument("name")
+    sp.set_defaults(func=cmd_cat)
+
+    sp = sub.add_parser("follow", help="tail -F /tmp/uart-live.log")
+    sp.set_defaults(func=cmd_follow)
+
+    sp = sub.add_parser("clear", help="truncate live log and drop marks")
+    sp.set_defaults(func=cmd_clear)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

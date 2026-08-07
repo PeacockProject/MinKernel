@@ -29,6 +29,12 @@ int qcom_usb_start_device(void);
  * — everything short of the gadget logic. */
 uint32_t qcom_usb_poll_events(void);
 
+/* Print the in-memory USB trace. Call AFTER the USB window, never during. */
+void qcom_usb_dump_trace(void);
+
+/* Progress marker from the PREVIOUS boot, read out of IMEM (survives reset). */
+uint32_t qcom_usb_last_step(void);
+
 /* Current DSTS link state (4 = DISCONNECTED, 14 = RESET, 0 = ON). */
 uint32_t qcom_usb_link_state(void);
 

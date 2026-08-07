@@ -152,27 +152,15 @@ static uint32_t g_bg = TEXT_BG;
 
 static void fb_flush_range(uint32_t y0, uint32_t y1)
 {
-	uint64_t start;
-	uint64_t end;
-	uint64_t p;
-
-	if (g_fb == 0) {
-		return;
-	}
-	if (y1 > g_height) {
-		y1 = g_height;
-	}
-	if (y0 >= y1) {
-		return;
-	}
-
-	start = (uint64_t)(uintptr_t)(g_fb + ((uint64_t)y0 * g_stride_px));
-	end = (uint64_t)(uintptr_t)(g_fb + ((uint64_t)y1 * g_stride_px));
-	start &= ~(CACHE_LINE - 1ULL);
-
-	for (p = start; p < end; p += CACHE_LINE) {
-		__asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
-	}
+	/* entry.S clears SCTLR_EL2.C: D-cache is off for all of stage0, so the
+	 * framebuffer is already coherent with the display controller. Running
+	 * dc civac here is both unnecessary and dangerous — under ABL page
+	 * tables the FB is often Device-mapped, and cache maintenance on
+	 * Device memory can hang the CPU (handoff §5.12–13). That showed up
+	 * as a silent freeze right after SETUP when usb_step() flushed a row.
+	 */
+	(void)y0;
+	(void)y1;
 	__asm__ volatile("dsb sy" : : : "memory");
 }
 

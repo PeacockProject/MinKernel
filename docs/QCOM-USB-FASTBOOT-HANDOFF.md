@@ -109,6 +109,39 @@ with a bus stall (an access that never returns a response) rather than a fault.
 
 ---
 
+## 4b. Session 2 findings (UART capture available)
+
+Grok added a GENI UART driver (`qcom_uart.c`) and `tools/uart-log`, which makes
+this debuggable. It also fixed several real things: `DEPSTARTCFG` resource index
+now in `DEPCMD[31:16]` (was `PAR0`), `ISP_IMI` on the EP0 TRB, a
+`GCC_USB30_PRIM_BCR` pulse, `g_xfer_active` tracking, and an
+`XferNotReady`-driven status stage (§6.1 below — now implemented).
+
+Ruled OUT this session, with evidence — do not re-chase these:
+
+- **Relocation / link-at-0.** `src` printed on-device as `0x40094f8d`
+  = load base `0x40080000` + link offset `0x14f8d`. Descriptor addressing is
+  correct.
+- **Watchdog reset.** `WDT0_EN` at `0xf017000+0x08` reads **0** — ABL hands over
+  with the watchdog DISABLED. A bite would reset, not freeze, anyway.
+  `pet_wdt()` is implemented now but is not load-bearing here.
+- **`dc civac` on the framebuffer.** Was a real hang (Device-mapped memory);
+  `fb_flush_range()` is now a barrier only, since the D-cache is off.
+- **Event-drain loop.** Bounded and correct; `count` decrements properly.
+
+Still true and important:
+
+- **The GENI UART wedges once USB is active.** Every log ends mid-string with
+  `ta:` — a string that exists NOWHERE in the image (verified with `strings`).
+  Use the framebuffer trace (`usb_step()`, text row 22-23) past that point; it
+  is the only channel that survives.
+- **The stall lands in code that cannot stall** — a bounded ≤32-iteration copy
+  loop, and then the gap between two adjacent `usb_step_hex()` calls. Marker
+  granularity says one thing and the code says another, which means something
+  about the execution model is still wrong. That contradiction is the thing to
+  attack next, not the control-transfer logic.
+- `MARK-D` never prints, so the CPU never leaves the 120k-bounded poll loop.
+
 ## 5. Bugs already found and fixed — do not re-find these
 
 1. **A read of an unpowered block hangs the CPU.** Probing `GSNPSID` before

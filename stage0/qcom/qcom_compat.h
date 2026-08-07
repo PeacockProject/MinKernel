@@ -54,3 +54,4 @@ void uart_puthex64_all(uint64_t v);
 void uart_quiesce_for_linux(void);
 
 #endif /* QCOM_COMPAT_H */
+uint32_t mk_wdt_enabled(void);

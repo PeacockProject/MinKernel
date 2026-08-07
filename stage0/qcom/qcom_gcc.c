@@ -33,6 +33,7 @@
 
 #define GCC_BASE                0x01400000UL
 
+#define GCC_USB30_PRIM_BCR      0x1A000
 #define GCC_USB30_PRIM_GDSCR    0x1A004
 #define GCC_USB30_PRIM_MASTER   0x1A010
 #define GCC_USB30_PRIM_SLEEP    0x1A014
@@ -108,6 +109,20 @@ int qcom_gcc_usb_enable(void)
 		uart_puts_all("[mk] gcc: usb30 GDSC powered on\r\n");
 	} else {
 		uart_puts_all("[mk] gcc: usb30 GDSC already on\r\n");
+	}
+
+	/* Block reset (GCC_USB30_PRIM_BCR). dwc3-qcom asserts it, waits ~10 µs,
+	 * deasserts, before touching the core — so we do not inherit whatever
+	 * host/device state ABL left behind. */
+	{
+		volatile uint32_t spin;
+		w32(GCC_BASE + GCC_USB30_PRIM_BCR, 1U);
+		for (spin = 0U; spin < 20000U; spin++) {
+		}
+		w32(GCC_BASE + GCC_USB30_PRIM_BCR, 0U);
+		for (spin = 0U; spin < 20000U; spin++) {
+		}
+		uart_puts_all("[mk] gcc: usb30 BCR pulsed\r\n");
 	}
 
 	/* Interconnect paths before the controller's own clocks: the core cannot

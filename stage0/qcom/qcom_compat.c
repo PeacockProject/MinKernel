@@ -18,7 +18,34 @@ void mk_stage0_wdt_restore_for_linux(void) { }
 void mk_stage0_display_restore_for_linux(void) { }
 void mk_stage0_log_reset_watchdog_state(const char *tag) { (void)tag; }
 
-void pet_wdt(void) { }
+/* APSS watchdog, trinket.dtsi:1239 — reg = <0xf017000 0x1000>, bark 11000 ms.
+ *
+ * This was an empty stub. It is implemented now for correctness, but note that
+ * on THIS device it is not load-bearing: ABL hands over with the watchdog
+ * DISABLED (WDT0_EN reads 0), which was verified on hardware. A watchdog bite
+ * would reset the SoC rather than freeze it, so it does not explain the USB
+ * hang — that remains a genuine CPU stall.
+ *
+ * Offsets from the downstream msm_watchdog_v2 driver:
+ *   WDT0_RST 0x04 (write 1 to pet)   WDT0_EN 0x08
+ *   WDT0_BARK_TIME 0x10              WDT0_BITE_TIME 0x14
+ */
+#define APSS_WDT_BASE   0x0F017000UL
+#define WDT0_RST        0x04U
+#define WDT0_EN         0x08U
+
+void pet_wdt(void)
+{
+	*(volatile uint32_t *)(APSS_WDT_BASE + WDT0_RST) = 1U;
+	__asm__ volatile("dsb sy" : : : "memory");
+}
+
+uint32_t mk_wdt_enabled(void);
+
+uint32_t mk_wdt_enabled(void)
+{
+	return *(volatile uint32_t *)(APSS_WDT_BASE + WDT0_EN);
+}
 
 /* --- previous-stage cmdline ---------------------------------------------- */
 static const char *g_abl_bootargs;
@@ -59,7 +86,6 @@ void uart_puthex64_all(uint64_t v)
 
 void uart_quiesce_for_linux(void)
 {
-	/* Nothing to quiesce: the GENI TX path here is stateless (one byte per
-	 * transfer, no FIFO burst left in flight) and we never reconfigured the
-	 * SE, so Linux's own driver finds it exactly as ABL left it. */
+	/* One-byte M_CMDs; poll_tx_done waits for each. Nothing left in flight
+	 * for Linux's geni serial driver to trip over. */
 }

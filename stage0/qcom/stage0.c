@@ -381,76 +381,14 @@ void mk_stage0_main(uint64_t fdt_ptr)
 	}
 	uart_puts_all("emmc: controller ok\r\n");
 
-	/* USB/fastboot is OFF by default.
-	 *
-	 * The hardware bring-up works — GDSC, clocks, QUSB2 PHY, QSCRATCH VBUS
-	 * override, core init and DEVTEN are all confirmed against a real host,
-	 * which enumerates us at high speed. What does NOT work yet is the gadget
-	 * layer: something in the EP0 path hangs the CPU outright (output stops
-	 * dead, not slowly), and until that is understood it must not sit in the
-	 * boot path. A bootloader that cannot reach its own menu is worse than one
-	 * without fastboot.
-	 *
-	 * Set USB_ENABLE to 1 to work on it. Everything it needs is still here. */
-#define USB_ENABLE 0
-#if USB_ENABLE
-	/* USB bring-up runs by default. POWER exits to the menu at any point.
-	 *
-	 * It used to be gated on holding VOLUME-UP, which was a poor choice: the
-	 * spare test device has no volume buttons at all. Power is the one key
-	 * that definitely exists. */
-	uart_puts_all("[mk] MARK-A usb block entered\r\n");
-	if (qcom_usb_probe()) {
-		uart_puts_all("[mk] MARK-B probe ok\r\n");
-		if (qcom_usb_start_device()) {
-			uart_puts_all("[mk] MARK-C device started\r\n");
-			uint32_t tries;
-			int prev_pw = qcom_key_power_held();
-
-			/* Screen stays quiet while transfers are in flight —
-			 * drawing costs tens of milliseconds and USB control
-			 * transfers have millisecond deadlines. */
-			qcom_fb_set_quiet(1);
-
-			for (tries = 0U; tries < 120000U; tries++) {
-				int pw;
-
-				(void)qcom_usb_poll_events();
-
-				/* Checked every pass so the menu is always one
-				 * press away, not after some fixed timeout. */
-				pw = qcom_key_power_held();
-				if (pw && !prev_pw) {
-					break;
-				}
-				prev_pw = pw;
-			}
-
-			qcom_fb_set_quiet(0);
-			uart_puts_all("[mk] MARK-D poll loop exited\r\n");
-		}
-	}
-	uart_puts_all("[mk] MARK-E usb block exited\r\n");
-#endif
-
-	/* Key probe, in words rather than colour: which key is held is exactly
-	 * the kind of thing a colour code cannot convey to every reader, and a
-	 * sentence says what a stripe cannot. */
+	/* Key probe first: USB poll loop exits on POWER, so SPMI must be up. */
 	if (!qcom_spmi_init()) {
 		uart_puts_all("keys: SPMI ARBITER NOT RESPONDING\r\n");
 	} else {
-		/* Sample all three FIRST: each read may log, and interleaving
-		 * those logs into a half-printed line is how the last run came
-		 * out unreadable. */
 		int up = qcom_key_volup_held();
 		int dn = qcom_key_voldown_held();
 		int pw = qcom_key_power_held();
 		{
-			/* Acceptance test for the SPMI addressing: PON's
-			 * PERPH_SUBTYPE must read 0x01..0x05 (vendor driver
-			 * qpnp-power-on.c). Anything else means we are reading
-			 * the wrong peripheral again and no key state below is
-			 * trustworthy, however plausible it looks. */
 			uint8_t sub = 0U;
 			uart_puts_all("keys: PON_SUBTYPE(want 01-05)=");
 			if (qcom_spmi_read8(0x0U, 0x0805U, &sub)) {
@@ -477,6 +415,48 @@ void mk_stage0_main(uint64_t fdt_ptr)
 		if (!up && !dn && !pw) { uart_puts_all(" none"); }
 		uart_puts_all("\r\n");
 	}
+
+	/* USB gadget / fastboot bring-up. Handoff §6.1 XferNotReady status
+	 * path is the current work item. POWER exits the poll loop to the menu.
+	 * UART is the debug channel — watch /tmp/uart-live.log. */
+#define USB_ENABLE 1
+#if USB_ENABLE
+	uart_puts_all("[mk] usb: last step before reset = 0x");
+	uart_puthex64_all(qcom_usb_last_step());
+	uart_puts_all("\r\n");
+	uart_puts_all("[mk] wdt: EN=0x");
+	uart_puthex64_all(mk_wdt_enabled());
+	uart_puts_all(" (ABL leaves it running; stage0 must pet it)\r\n");
+	uart_puts_all("[mk] MARK-A usb block entered\r\n");
+	if (qcom_usb_probe()) {
+		uart_puts_all("[mk] MARK-B probe ok\r\n");
+		if (qcom_usb_start_device()) {
+			uart_puts_all("[mk] MARK-C device started\r\n");
+			uint32_t tries;
+			int prev_pw = qcom_key_power_held();
+
+			/* Screen quiet: FB draws miss USB control deadlines. */
+			qcom_fb_set_quiet(1);
+
+			for (tries = 0U; tries < 200000U; tries++) {
+				int pw;
+
+				(void)qcom_usb_poll_events();
+
+				pw = qcom_key_power_held();
+				if (pw && !prev_pw) {
+					break;
+				}
+				prev_pw = pw;
+			}
+
+			qcom_fb_set_quiet(0);
+			uart_puts_all("[mk] MARK-D poll loop exited\r\n");
+			qcom_usb_dump_trace();
+		}
+	}
+	uart_puts_all("[mk] MARK-E usb block exited\r\n");
+#endif
 
 	/* Both halves exist now — framebuffer out, PMIC keys in — so the
 	 * bootloader can ask instead of guessing. The timeout is in polls rather

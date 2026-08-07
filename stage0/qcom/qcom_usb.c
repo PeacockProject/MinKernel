@@ -1113,11 +1113,10 @@ void qcom_usb_handle_event(uint32_t evt)
 			usb_step("reset");
 			ep0_end_transfer(1U);
 			ep0_out_start();   /* ends ep0 if active, then arms SETUP */
-			uart_puts_all("[mk] usb: after reset xfer0=");
-			uart_put_hex64(g_xfer_active[0]);
-			uart_puts_all(" trbctrl=0x");
-			uart_put_hex64(g_ep0_trb.ctrl);
-			uart_puts_all("\r\n");
+			/* No UART inside the event path: GENI TX is the last thing
+			 * running before every freeze, and it wedges the moment USB
+			 * is active. Control experiment -- if removing these gets us
+			 * past conndone, the instrumentation was the trigger. */
 		} else if (type == 2U) {        /* CONNECT DONE */
 			usb_step("conndone");
 			/* Only re-arm if SETUP is not live (HWO still set). */
@@ -1126,11 +1125,7 @@ void qcom_usb_handle_event(uint32_t evt)
 			    (g_ep0_trb.ctrl & TRB_CTRL_HWO) == 0U) {
 				ep0_out_start();
 			}
-			uart_puts_all("[mk] usb: conndone xfer0=");
-			uart_put_hex64(g_xfer_active[0]);
-			uart_puts_all(" trbctrl=0x");
-			uart_put_hex64(g_ep0_trb.ctrl);
-			uart_puts_all("\r\n");
+			/* see note above -- no UART in the event path */
 		}
 		return;
 	}

@@ -980,7 +980,20 @@ static void ep0_out_start(void)
 	 * one on the same endpoint (gadget.c:4155). Re-arming over a live
 	 * transfer is what leaves the core in a state where the next command
 	 * returns NO_RESOURCE. */
-	ep0_end_transfer(0U);
+	/* ENDTRANSFER only when something is actually running.
+	 *
+	 * queue_trb() already guards this call with g_xfer_active; this one did
+	 * not, so every re-arm issued ENDTRANSFER against an endpoint whose
+	 * transfer had already been retired by XferComplete. Ending a transfer
+	 * that is not active leaves ep0 not listening: the STARTTRANSFER that
+	 * follows reports success, but the next SETUP is never delivered. That
+	 * is the failure right after SET_ADDRESS -- the address is programmed
+	 * correctly (DCFG reads back the right DEVADDR) and the host's
+	 * GET_DESCRIPTOR to the new address simply goes unanswered until it
+	 * gives up and resets the bus. */
+	if (g_xfer_active[0] != 0U) {
+		ep0_end_transfer(0U);
+	}
 	g_ep0_state = EP0_WAIT_SETUP;
 	g_three_stage = 0U;
 	g_ep0_expect_in = 0U;
@@ -988,6 +1001,9 @@ static void ep0_out_start(void)
 	 * bpl/bph as the TRB address after "complete" on this silicon
 	 * (usb9 saw setup pkt=40 e0 19 40 = &g_trb_out). */
 	queue_trb(0U, &g_ep0_trb, g_setup_buf, 8U, TRBCTL_CONTROL_SETUP);
+	uart_puts_all("[mk] usb: SETUP armed act=");
+	uart_put_hex64(g_xfer_active[0]);
+	uart_puts_all("\r\n");
 }
 
 /* Issue the status-stage TRB. Direction and TRB type come from the SETUP that
@@ -998,6 +1014,11 @@ static void ep0_do_control_status(void)
 	                                : TRBCTL_CONTROL_STATUS2;
 
 	usb_step("status");
+	uart_puts_all("[mk] usb: ST3=");
+	uart_put_hex64(g_three_stage);
+	uart_puts_all(" in=");
+	uart_put_hex64(g_ep0_expect_in);
+	uart_puts_all("\r\n");
 	if (g_three_stage && g_ep0_expect_in) {
 		/* Data was IN → status is OUT on ep0. */
 		g_ep0_state = EP0_STATUS_OUT;
@@ -1065,7 +1086,24 @@ static void ep0_handle_setup(void)
 			len = 32U;
 		}
 	} else if (breq == 5U) {                /* SET_ADDRESS */
-		g_pending_addr = (uint8_t)(wval & 0x7FU);
+		/* Program DCFG NOW, on the SETUP -- not after the status stage.
+		 *
+		 * This is what dwc3_ep0_set_address() does (ep0.c): the address
+		 * is written the moment the request is decoded, and the
+		 * controller takes care of completing the status transaction at
+		 * the old address. Deferring it to ep0_complete_status() looked
+		 * safer but is what stalled enumeration here: DCFG read back the
+		 * correct DEVADDR, yet the host's GET_DESCRIPTOR to the new
+		 * address was never delivered and it reset the bus instead. */
+		uint32_t dcfg = r32(DWC3_BASE + DWC3_DCFG);
+
+		dcfg &= ~DWC3_DCFG_DEVADDR_MASK;
+		dcfg |= ((uint32_t)(wval & 0x7FU)) << 3;
+		w32(DWC3_BASE + DWC3_DCFG, dcfg);
+		g_pending_addr = 0U;
+		uart_puts_all("[mk] usb: addr now 0x");
+		uart_put_hex64(wval & 0x7FU);
+		uart_puts_all("\r\n");
 	}
 
 	if (g_three_stage != 0U && src != 0 && g_ep0_expect_in != 0U) {
@@ -1153,9 +1191,14 @@ static void ep0_complete_status(void)
 		w32(DWC3_BASE + DWC3_DCFG, reg);
 		uart_puts_all("[mk] usb: addr set to ");
 		uart_put_hex64(g_pending_addr);
+		uart_puts_all(" DCFG=");
+		uart_put_hex64(r32(DWC3_BASE + DWC3_DCFG));
+		uart_puts_all(" DSTS=");
+		uart_put_hex64(r32(DWC3_BASE + DWC3_DSTS));
 		uart_puts_all("\r\n");
 		g_pending_addr = 0U;
 	}
+	uart_puts_all("[mk] usb: xfer done\r\n");
 	ep0_out_start();
 }
 
@@ -1166,6 +1209,7 @@ void qcom_usb_handle_event(uint32_t evt)
 
 		usb_step("devevt");
 		if (type == 1U) {               /* USB RESET */
+			uart_puts_all("[mk] usb: BUS RESET\r\n");
 			/* Always rebuild SETUP after bus reset. Do NOT clear
 			 * g_xfer_active before ep0_out_start — that skips
 			 * ENDTRANSFER and the following STARTTRANSFER fails

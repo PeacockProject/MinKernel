@@ -159,9 +159,19 @@ static void fb_flush_range(uint32_t y0, uint32_t y1)
 	 * Device memory can hang the CPU (handoff §5.12–13). That showed up
 	 * as a silent freeze right after SETUP when usb_step() flushed a row.
 	 */
+	/* No barrier either.
+	 *
+	 * The D-cache is off, so framebuffer stores are already visible to the
+	 * display controller without one. And a bare `dsb sy` is the ONLY
+	 * stall-capable instruction on this path: it waits for every outstanding
+	 * memory access to retire, which with the USB controller mid-DMA is a
+	 * place the CPU can sit forever.
+	 *
+	 * That matches the evidence exactly -- the trace glyphs for a step appear
+	 * on screen (the stores landed) and execution never reaches the next
+	 * statement, which is six instructions of arithmetic later. */
 	(void)y0;
 	(void)y1;
-	__asm__ volatile("dsb sy" : : : "memory");
 }
 
 void qcom_fb_flush(void)

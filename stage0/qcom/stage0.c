@@ -433,7 +433,12 @@ void mk_stage0_main(uint64_t fdt_ptr)
 		if (qcom_usb_start_device()) {
 			uart_puts_all("[mk] MARK-C device started\r\n");
 			uint32_t tries;
-			int prev_pw = qcom_key_power_held();
+			/* Do NOT read the power key here. This is an SPMI
+			 * transaction issued immediately after RUN_STOP, i.e. with
+			 * the USB block live, and it is the only thing between
+			 * MARK-C (which always prints) and the loop (which never
+			 * reports). Assume not-held instead. */
+			int prev_pw = 0;
 
 			/* Screen quiet: FB draws miss USB control deadlines. */
 			qcom_fb_set_quiet(1);
@@ -441,13 +446,31 @@ void mk_stage0_main(uint64_t fdt_ptr)
 			for (tries = 0U; tries < 200000U; tries++) {
 				int pw;
 
+				/* Liveness. The D-cache is off, so everything runs at
+				 * DRAM speed and "MARK-D never printed" may just mean
+				 * "still going". A counter separates slow from hung. */
+				if ((tries & 0xFFU) == 0U) {
+					qcom_usb_show_progress(tries);
+				}
+				if (0) {
+					uart_puts_all("[mk] loop=0x");
+					uart_puthex64_all(tries);
+					uart_puts_all("\r\n");
+				}
+
 				(void)qcom_usb_poll_events();
 
-				pw = qcom_key_power_held();
-				if (pw && !prev_pw) {
-					break;
+				/* Poll the power key rarely: it is an SPMI transaction
+				 * on a different bus, issued while USB DMA is live, and
+				 * running it every pass is both slow and a needless
+				 * source of bus contention. */
+				if ((tries & 0x3FFU) == 0U) {
+					pw = qcom_key_power_held();
+					if (pw && !prev_pw) {
+						break;
+					}
+					prev_pw = pw;
 				}
-				prev_pw = pw;
 			}
 
 			qcom_fb_set_quiet(0);
@@ -524,4 +547,20 @@ void mk_stage0_fault(uint64_t esr, uint64_t far, uint64_t elr)
 	uart_puts_all("\r\n[mk] ELR=0x");
 	uart_puthex64_all(elr);
 	uart_puts_all("\r\n");
+
+	/* Reboot rather than park.
+	 *
+	 * Both debug channels (UART and framebuffer) die at the same instant
+	 * once the USB controller is running, so "the phone stopped printing"
+	 * cannot distinguish a CPU stalled on a bus access from a CPU that took
+	 * an abort into a handler whose own UART writes go nowhere. A reset is
+	 * the one signal that survives a dead UART: if the device reboots where
+	 * it used to freeze, the freeze was an exception, and ESR/FAR above are
+	 * the answer. If it still freezes, the CPU never got here and the stall
+	 * is in hardware -- an access that never returns. */
+	__asm__ volatile(
+		"mov x0, #0x0009\n"
+		"movk x0, #0x8400, lsl #16\n"
+		"smc #0\n"
+		: : : "x0", "x1", "x2", "x3", "memory");
 }

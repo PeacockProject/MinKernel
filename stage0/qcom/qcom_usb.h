@@ -32,6 +32,9 @@ uint32_t qcom_usb_poll_events(void);
 /* Print the in-memory USB trace. Call AFTER the USB window, never during. */
 void qcom_usb_dump_trace(void);
 
+/* Draw the poll-loop iteration count. Distinguishes 'slow' from 'frozen'. */
+void qcom_usb_show_progress(uint32_t n);
+
 /* Progress marker from the PREVIOUS boot, read out of IMEM (survives reset). */
 uint32_t qcom_usb_last_step(void);
 

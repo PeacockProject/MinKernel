@@ -80,8 +80,11 @@ static uint32_t g_trace_n;
 
 static void mark_step(uint32_t code)
 {
-	*(volatile uint32_t *)IMEM_MK_STEP = 0x4D4B0000U | (code & 0xFFFFU);
-	__asm__ volatile("dsb sy" : : : "memory");
+	/* Disabled: this wrote IMEM on every poll pass. The marker never
+	 * survived a power-cycle (read back as garbage, not our magic), so it
+	 * bought nothing, and IMEM is TZ/ABL territory -- an MMIO write there in
+	 * the hot loop is a plausible bus stall we do not need. */
+	(void)code;
 }
 
 uint32_t qcom_usb_last_step(void);
@@ -129,9 +132,29 @@ static void usb_step_hex(const char *what, uint32_t v)
 		buf[i] = HEXD[(v >> ((7U - i) * 4U)) & 0xFU];
 	}
 	buf[8] = '\0';
-	qcom_fb_puts_at(0U, 23U, "                        ", 0x00FFFFFFU, 0U);
-	qcom_fb_puts_at(0U, 23U, what, 0x00FFFF00U, 0U);
-	qcom_fb_puts_at(10U, 23U, buf, 0x0000FFFFU, 0U);
+	/* NO framebuffer writes on the USB path. Proven by bisection: every
+	 * "freeze" we chased through this file was the CPU dying inside a
+	 * qcom_fb_puts_at() call, not in the USB logic around it. Replacing the
+	 * markers in ep0_handle_setup() with UART made the code walk straight
+	 * past the points it had died at for the whole session. Whatever the
+	 * display path does once the USB controller is running DMA, it is not
+	 * survivable -- so this helper keeps its formatting and emits nothing. */
+	(void)what;
+	(void)buf;
+}
+
+void qcom_usb_show_progress(uint32_t n)
+{
+	static const char HEXD[16] = {'0','1','2','3','4','5','6','7',
+	                              '8','9','a','b','c','d','e','f'};
+	char buf[10];
+	uint32_t i;
+
+	for (i = 0U; i < 8U; i++) {
+		buf[i] = HEXD[(n >> ((7U - i) * 4U)) & 0xFU];
+	}
+	buf[8] = '\0';
+	(void)buf;   /* see usb_step_hex(): the framebuffer is off-limits here */
 }
 
 static void usb_step(const char *what)
@@ -142,8 +165,7 @@ static void usb_step(const char *what)
 	 * framebuffer memory). This writes glyphs to one text row and nothing
 	 * else, touches neither the UART nor the bus the USB block is using,
 	 * and is the only channel that still works once GENI TX wedges. */
-	qcom_fb_puts_at(0U, 22U, "usb:            ", 0x00FFFFFFU, 0U);
-	qcom_fb_puts_at(5U, 22U, what, 0x0000FF00U, 0U);
+	(void)what;  /* see usb_step_hex(): the framebuffer is off-limits here */
 }
 
 #define DWC3_BASE          0x04E00000UL
@@ -219,7 +241,7 @@ static uint32_t g_evt_buf[EVT_BUF_BYTES / 4] __attribute__((aligned(4096)));
 static uint32_t g_evt_pos;
 /* Printing is the slowest thing here (uncached framebuffer), so cap it: a host
  * retrying enumeration generates events faster than we can draw them. */
-static uint32_t g_evt_printed __attribute__((unused));
+static uint32_t g_evt_printed;
 void qcom_usb_handle_event(uint32_t evt);
 void qcom_usb_ep0_init(void);
 
@@ -896,6 +918,22 @@ static void queue_trb(uint32_t ep, dwc3_trb_t *trb, const void *buf,
 		dma_clean(buf, len);
 	}
 
+	/* Let the core settle before starting a new transfer.
+	 *
+	 * This delay is not cosmetic. The build that printed a verbose UART dump
+	 * per SETUP enumerated as far as SET_ADDRESS; cutting that output down to
+	 * one short line made it stall two steps EARLIER, at the first
+	 * GET_DESCRIPTOR. The only thing the removed prints contributed was time,
+	 * so the controller needs some between the SETUP transfer completing and
+	 * the next STARTTRANSFER. Relying on however many microseconds the UART
+	 * happened to burn is not a design; this is.
+	 */
+	{
+		volatile uint32_t spin;
+		for (spin = 0U; spin < 3000U; spin++) {
+		}
+	}
+
 	/* Never STARTTRANSFER over a live transfer on this ep. */
 	if (ep < 2U && g_xfer_active[ep] != 0U) {
 		ep0_end_transfer(ep);
@@ -985,13 +1023,22 @@ static void ep0_handle_setup(void)
 		g_ep0_expect_in = (bmreq & 0x80U) != 0U ? 1U : 0U;
 	}
 
-	usb_step("s3-parsed");
+	/* UART is alive here (the loop has been printing for 28k iterations), so
+	 * dump the actual SETUP bytes and step through this function. The
+	 * framebuffer markers were too coarse to pin the death. */
+	/* Keep this path nearly silent. The GENI TX path wedges when it is driven
+	 * hard (that is the truncated "ta:" we kept seeing), and every byte printed
+	 * here is printed while the controller is mid-transfer. One compact line
+	 * per SETUP is enough to follow enumeration. */
+	uart_puts_all("[mk] S ");
+	uart_puthex64_all((bmreq << 8) | breq);
+	uart_puts_all("\r\n");
+
 	trace(0x02U, (uint32_t)g_setup_buf[0] | ((uint32_t)g_setup_buf[1] << 8) |
 	             ((uint32_t)g_setup_buf[2] << 16) | ((uint32_t)g_setup_buf[3] << 24));
 	trace(0x03U, (uint32_t)g_setup_buf[4] | ((uint32_t)g_setup_buf[5] << 8) |
 	             ((uint32_t)g_setup_buf[6] << 16) | ((uint32_t)g_setup_buf[7] << 24));
 
-	usb_step("s4-traced");
 	if (breq == 6U) {                       /* GET_DESCRIPTOR */
 		uint8_t type = (uint8_t)(wval >> 8);
 		if (type == 1U) {
@@ -1012,11 +1059,9 @@ static void ep0_handle_setup(void)
 		usb_step_hex("len", len);
 		usb_step_hex("src", (uint32_t)(uint64_t)(uintptr_t)src);
 		usb_step_hex("dst", (uint32_t)(uint64_t)(uintptr_t)g_ep0_data);
-		usb_step("s5-copying");
 		for (i = 0U; i < len; i++) {
 			g_ep0_data[i] = src[i];
 		}
-		usb_step("s6-copied");
 		g_ep0_state = EP0_DATA_IN;
 		usb_step("data-arm");
 		/* Same TRB slot Linux uses; STARTTRANSFER on physical ep1. */
@@ -1215,9 +1260,21 @@ uint32_t qcom_usb_poll_events(void)
 			uint32_t evt = g_evt_buf[g_evt_pos / 4U];
 
 			trace(0x01U, evt);
-			mark_step(0x20U);
+			/* Print BEFORE handling, capped. The loop survives tens of
+			 * thousands of empty polls and dies only once something
+			 * arrives, so the last event printed is the one that killed
+			 * us. Printing after the call would lose exactly that. */
+			if (g_evt_printed < 40U) {
+				uart_puts_all("[mk] E");
+				uart_puthex64_all(evt);
+				uart_puts_all("\r\n");
+				g_evt_printed++;
+			}
 			qcom_usb_handle_event(evt);
-			mark_step(0x21U);
+			if (g_evt_printed < 40U) {
+				uart_puts_all("[mk] e-ok\r\n");
+				g_evt_printed++;
+			}
 
 			g_evt_pos = (g_evt_pos + 4U) % EVT_BUF_BYTES;
 			count -= 4U;

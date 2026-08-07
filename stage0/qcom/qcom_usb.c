@@ -810,7 +810,17 @@ typedef struct {
  * IN/OUT TRBs are legal in the databook but were still hanging on DATA for us —
  * match Linux exactly: one TRB, reused after SETUP completes.
  */
-static dwc3_trb_t g_ep0_trb __attribute__((aligned(64)));
+/* One TRB per PHYSICAL endpoint, not one for the whole of EP0.
+ *
+ * ep0 (OUT) and ep1 (IN) are separate endpoints and can each have a transfer
+ * descriptor live at the same time -- a control transfer routinely has the
+ * data stage running on ep1 while ep0 is being re-armed for the next SETUP.
+ * Sharing a single TRB meant ep0_out_start() overwrote the descriptor ep1 was
+ * still referencing. That is why enumeration died immediately after
+ * SET_ADDRESS: the re-arm scribbled on the status TRB, no SETUP was ever
+ * armed, the host saw silence at the new address and reset the bus. */
+static dwc3_trb_t g_ep0_trb __attribute__((aligned(64)));   /* ep0: SETUP/STATUS-OUT */
+static dwc3_trb_t g_ep1_trb __attribute__((aligned(64)));   /* ep1: DATA-IN/STATUS-IN */
 static uint8_t g_ep0_trb_pad[48] __attribute__((used));
 static uint8_t g_setup_buf[64] __attribute__((aligned(64)));
 static uint8_t g_ep0_data[256] __attribute__((aligned(64)));
@@ -995,7 +1005,7 @@ static void ep0_do_control_status(void)
 	} else {
 		/* 2-stage, or 3-stage data OUT → status is IN on ep1. */
 		g_ep0_state = EP0_STATUS_IN;
-		queue_trb(1U, &g_ep0_trb, g_ep0_data, 0U, trbctl);
+		queue_trb(1U, &g_ep1_trb, g_ep0_data, 0U, trbctl);
 	}
 }
 
@@ -1030,8 +1040,14 @@ static void ep0_handle_setup(void)
 	 * hard (that is the truncated "ta:" we kept seeing), and every byte printed
 	 * here is printed while the controller is mid-transfer. One compact line
 	 * per SETUP is enough to follow enumeration. */
-	uart_puts_all("[mk] S ");
-	uart_puthex64_all((bmreq << 8) | breq);
+	uart_puts_all("[mk] S bmreq=");
+	uart_puthex64_all(bmreq);
+	uart_puts_all(" breq=");
+	uart_puthex64_all(breq);
+	uart_puts_all(" wval=");
+	uart_puthex64_all(wval);
+	uart_puts_all(" wlen=");
+	uart_puthex64_all(wlen);
 	uart_puts_all("\r\n");
 
 	trace(0x02U, (uint32_t)g_setup_buf[0] | ((uint32_t)g_setup_buf[1] << 8) |
@@ -1061,11 +1077,13 @@ static void ep0_handle_setup(void)
 		usb_step_hex("dst", (uint32_t)(uint64_t)(uintptr_t)g_ep0_data);
 		for (i = 0U; i < len; i++) {
 			g_ep0_data[i] = src[i];
+			uart_puts_all(".");
 		}
+		uart_puts_all("\r\n");
 		g_ep0_state = EP0_DATA_IN;
 		usb_step("data-arm");
 		/* Same TRB slot Linux uses; STARTTRANSFER on physical ep1. */
-		queue_trb(1U, &g_ep0_trb, g_ep0_data, len, TRBCTL_CONTROL_DATA);
+		queue_trb(1U, &g_ep1_trb, g_ep0_data, len, TRBCTL_CONTROL_DATA);
 		uart_puts_all("[mk] usb: DATA ok\r\n");
 		return;
 	}

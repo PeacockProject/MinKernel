@@ -443,7 +443,7 @@ void mk_stage0_main(uint64_t fdt_ptr)
 			/* Screen quiet: FB draws miss USB control deadlines. */
 			qcom_fb_set_quiet(1);
 
-			for (tries = 0U; tries < 200000U; tries++) {
+			for (tries = 0U; tries < 4000000U; tries++) {
 				int pw;
 
 				/* Liveness. The D-cache is off, so everything runs at

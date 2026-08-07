@@ -1,13 +1,20 @@
 # MinKernel on SM6125 (ginkgo) — USB/fastboot handoff
 
-Status as of the last session. Written so someone else (or another model) can
-pick this up without re-deriving anything.
+Written so someone else (or another model) can pick this up without
+re-deriving anything.
 
-**Short version:** all the device-specific hardware bring-up works and is
-verified against a real Linux host — the host enumerates us at high speed and
-sends SETUP packets. The USB *gadget* layer does not work: we wedge the CPU
-between receiving a SETUP packet and issuing the data-stage `STARTTRANSFER`.
-`USB_ENABLE` is `0` in `stage0/qcom/stage0.c`, so the phone boots normally.
+**Short version: fastboot works.** The device enumerates on a real Linux host,
+answers commands, and keeps answering while the boot menu is on screen:
+
+```
+$ fastboot devices
+MinKernel-ginkgo    fastboot
+$ fastboot getvar product
+product: MinKernel
+```
+
+`USB_ENABLE` is `1`. The remaining work is the fastboot *command set*, not the
+USB stack.
 
 ---
 
@@ -25,7 +32,7 @@ flashed/booted without relying on ABL's own fastboot.
 
 ---
 
-## 2. Hardware map (all from the ginkgo mainline DTS + Linux drivers, not guessed)
+## 2. Hardware map (from the ginkgo mainline DTS + Linux drivers, not guessed)
 
 | Block | Address | Notes |
 |---|---|---|
@@ -38,12 +45,13 @@ flashed/booted without relying on ABL's own fastboot.
 | `GCC_CFG_NOC_USB3_PRIM_AXI` | GCC + `0x1a084` | |
 | `GCC_AHB2PHY_USB` | GCC + `0x1d008` | the PHY's AHB path |
 | `GCC_QUSB2PHY_PRIM_BCR` | GCC + `0x1c000` | PHY block reset |
-| `GCC_USB30_PRIM_BCR` | GCC + `0x1a000` | **never used yet** — see §6 |
+| `GCC_USB30_PRIM_BCR` | GCC + `0x1a000` | pulsed at bring-up |
 | QUSB2 PHY | `0x01613000` size `0x180` | `qcom,sm6115-qusb2-phy` |
 | QSCRATCH wrapper | `0x04ef8800` size `0x400` | `qcom,sm6125-dwc3` — the *parent* node |
 | dwc3 core | `0x04e00000` size `0xcd00` | `snps,dwc3`, `maximum-speed = "high-speed"` |
 | apps_smmu | `0x0c600000` size `0x80000` | dwc3 `iommus = <&apps_smmu 0x100 0x0>` |
 | IMEM restart_reason | `0x0c12565c` | bootloader magic `0x77665500` |
+| APSS watchdog | `0x0f017000` | `WDT0_RST` +`0x04`, `WDT0_EN` +`0x08` — **disabled** at handoff |
 | PSCI | SMC `x0=0x84000009` | `SYSTEM_RESET`; there is **no** `qcom,pshold` node in sm6125.dtsi |
 
 USB 2.0 only (`maximum-speed = "high-speed"`), so there is no PIPE PHY and none
@@ -55,228 +63,216 @@ Reference sources used (all on disk):
     ~/Documents/skunk/ginkgo/mainline-linux/drivers/phy/qualcomm/phy-qcom-qusb2.c
     ~/Documents/skunk/ginkgo/mainline-linux/drivers/clk/qcom/gcc-sm6125.c
     ~/Documents/skunk/ginkgo/ginkgo-kernel/                       (downstream MSM kernel)
-    decompiled DT:  dtc -I dtb -O dts <dtb from test-harness/boot-ginkgo-test.img>
+    decompiled DT:  dtc -I dtb -O dts <dtb from the matching phone's boot.img>
 
 ---
 
-## 3. Verified working (evidence, not assumption)
+## 3. What works (verified on hardware, not assumed)
+
+Full enumeration and a working fastboot session. The device-side log for one
+complete run:
+
+    GET_DESCRIPTOR(DEVICE, 64)   -> 18 bytes
+    SET_ADDRESS(n)
+    GET_DESCRIPTOR(DEVICE, 18)   -> full descriptor at the new address
+    GET_DESCRIPTOR(CONFIG, 9)    -> config header
+    GET_DESCRIPTOR(CONFIG, 32)   -> full config
+    GET_DESCRIPTOR(STRING, 0/1/2/3)
+    SET_CONFIGURATION(1)         -> "bulk endpoints up"
+    bulk OUT len=0xe -> "getvar:product" -> bulk IN done
+
+Host side:
+
+    usb 1-3: New USB device found, idVendor=18d1, idProduct=4ee0, bcdDevice= 1.00
 
 | Stage | Evidence |
 |---|---|
 | GDSC + branch clocks | dwc3 registers readable at all |
 | dwc3 identity | `GSNPSID = 0x5533330a` (DWC_usb3 rev **3.30a**) |
 | QUSB2 PHY | `PHY PLL locked` |
-| QSCRATCH VBUS override | link leaves `DISCONNECTED`; host sees an attach |
-| Core init, device mode | `GSTS` CURMOD = 0 |
-| `DEVTEN` | events arrive: `0x0101` RESET, `0x0201` CONNECT_DONE, `0x00030601` SUSPEND |
-| Event buffer DMA | those events are read out of our buffer correctly |
-| Host attach | `usb 1-9: new high-speed USB device number N using xhci_hcd` |
-| SETUP delivery | on-screen trace reaches `usb step: setup` |
+| QSCRATCH VBUS override | host sees an attach |
+| Event buffer DMA | events read out of our buffer correctly |
+| EP0 control transfers | all three stages, both 2-stage and 3-stage |
+| Addressing | `DCFG` reads back the right `DEVADDR`; host proceeds |
+| String descriptors | `fastboot devices` shows `MinKernel-ginkgo` |
+| Bulk endpoints | `getvar` round trips, repeatedly |
+| Fastboot during menu | commands answered with the menu on screen |
 
-Also working, unrelated to USB: boot menu (framebuffer text, PMIC keys, edge
-detection, countdown), Peacock logo + `MinKernel` wordmark, shared menu renderer
-for both SoCs, reboot-to-fastboot, GPT scan.
-
----
-
-## 4. Session 3 findings — and one retracted conclusion
-
-**RETRACTED: "the SoC hard-resets".** ABL prints `PONReason HARD_RESET` on the
-boot after a failure, and that was mistaken for a TZ-triggered reset. It is not:
-the operator holds POWER to recover the frozen phone, and that is what ABL is
-reporting. **The phone genuinely freezes.** Do not chase a reset.
-
-**FREEZE, NOT RESET — confirmed.** The device sits on the debug screen
-indefinitely; it does not reboot. The `PONReason HARD_RESET` seen on later boots
-is the operator power-cycling to recover. Three explanations for `ta:` were
-offered and all three were wrong (wedged FIFO from event-path prints;
-post-reset ABL bytes; TZ reset). Do not trust any of them.
-
-**Latest control experiment:** with every `uart_puts_all()` removed from the USB
-event path, the freeze still happens and the log now ends at **`MARK-C`** —
-i.e. on entry to the poll loop, before any event is handled. Raw bytes are:
-
-    [mk] MARK-C device started\r\r\n \r ta:
-
-and then the stream stops. `ta:` is four trailing bytes of unknown origin,
-emitted as the CPU stops. It is NOT in the image (byte-searched).
-
-So the UART is exonerated as the *cause* — removing it did not fix the freeze —
-but it is still unusable past this point.
-
-**`ta:` origin is still unexplained.** It ends every capture, identically. It is NOT in
-the image — byte-searched for the exact 3-byte sequence (note `strings` has a
-4-char minimum and will not find it). Deterministic output implies a
-deterministic cause, so it is worth explaining rather than dismissing as noise.
-
-**SMMU state, measured (do not re-derive):**
-
-    sCR0 = 0x00200406   CLIENTPD=0 (SMMU ENABLED), USFCFG=1 (unmatched -> fault)
-    nSMR = 0x36
-    SID 0x100 -> SMR[2],  S2CR = 0x00000001  ->  TYPE=0 = TRANSLATION
-
-dwc3 DMA is translated through a context bank ABL owns, not bypassed.
-
-**Do NOT write S2CR.** Writing `(1<<16)` to request BYPASS reads back as
-`0x00020000` — TYPE=2 = **FAULT** — and the USB block then dies immediately
-after the SMMU dump instead of reaching device init. The write is transformed,
-not applied; SMMU global registers are frequently secure-only on Qualcomm.
-Never set `sCR0.CLIENTPD`: it bypasses every master on this SMMU.
-
-**Evidence AGAINST the SMMU being the fault:** event-buffer DMA works fine under
-TYPE=0, so ABL's context bank evidently maps DRAM.
-
-**Methodology note that cost real time:** `uart-log cat` immediately after
-`fastboot boot` returns a truncated capture, which was misread as "the code
-died earlier". Always wait ~10 s before reading a slice.
+Also working, unrelated to USB: boot menu, Peacock logo + `MinKernel` wordmark,
+shared menu renderer for both SoCs, reboot-to-fastboot, GPT scan.
 
 ---
 
-## 4-old. The failure as originally characterised
+## 4. The bug that ate most of the debugging: it was the tracer
 
-Host side, every time:
+For a long time this looked like a hardware hang — the phone froze between
+receiving a SETUP packet and issuing the data stage, with no output on any
+channel, and EL2 vectors that never fired.
 
-    usb 1-9: new high-speed USB device number N using xhci_hcd
-    usb 1-9: device descriptor read/64, error -110      (timeout — nothing answered)
-    usb 1-9: device descriptor read/64, error -71       (protocol error)
-    usb 1-9: Device not responding to setup address.
-    usb usb1-port9: unable to enumerate USB device
+**It was `qcom_fb_puts_at()`.** The on-screen debug tracer was the thing dying,
+not the USB code around it.
 
-Phone side: the on-screen trace (`qcom_usb.c:usb_step()`, drawn on text row 20)
-freezes at **`setup`**. That trace point is in `qcom_usb_handle_event()` right
-before `ep0_handle_setup()`. The next trace point (`starttx`, inside
-`queue_trb()`) is never reached.
+How it was established, so nobody repeats the search:
 
-So: the host's `GET_DESCRIPTOR` arrives, the SETUP TRB completes, the endpoint
-event is decoded — and we hang before issuing the data stage. **The CPU is
-wedged**, not merely slow: no further output of any kind, and the power key
-(polled every loop iteration) stops responding.
+- Replacing the `usb_step()` markers in `ep0_handle_setup()` with UART made
+  execution walk straight past the points it had died at for hours.
+- The death then moved to the *next* remaining framebuffer call —
+  `usb_step_hex("len"/"src"/"dst")`, which sits between the descriptor
+  selection and the copy.
+- Every stall location ever recorded (`setup`, `s4-traced`, `s5-copying`, the
+  gap before `dst`) was a `qcom_fb_puts_at()` call and nothing else.
+- It explains the one fact that never fit: the poll loop surviving ~28k
+  iterations, because nothing writes to the screen until an event arrives.
 
-Between those two trace points there is only: a `dsb`, byte parsing of the
-setup packet, and a bounded copy loop. That does not add up, which means the
-model of what is executing there is wrong. **That is the thing to attack.**
+`usb_step()`, `usb_step_hex()` and `qcom_usb_show_progress()` keep their
+signatures and emit nothing. **Do not put the framebuffer back on the USB
+path.**
 
-Note there are now EL2 exception vectors installed (`entry.S`), and they do
-**not** fire — so it is not a synchronous abort or SError. That is consistent
-with a bus stall (an access that never returns a response) rather than a fault.
+### Retracted conclusions from earlier sessions — do not chase these
+
+- **"The SoC hard-resets."** No. `PONReason HARD_RESET` is the operator
+  power-cycling to recover a frozen phone.
+- **"The watchdog bites."** No. `WDT0_EN` reads `0` — disabled at handoff.
+- **"`dsb sy` in `fb_flush_range()` stalls."** No. Removing it changed nothing.
+- **"The SMMU faults."** No evidence. Event-buffer DMA works through the same
+  StreamID `0x100` under `TYPE=0` (TRANSLATION). Also: **do not write `S2CR`** —
+  requesting BYPASS (`1<<16`) reads back as `0x00020000` (TYPE=2 = FAULT), i.e.
+  the write is transformed, not applied. Never set `sCR0.CLIENTPD`; the display
+  controller streams through this SMMU.
+- **`ta:`** is garbage from an aborted GENI transfer as the UART dies. It exists
+  nowhere in the image (byte-searched; note `strings` has a 4-char minimum and
+  will never find a 3-byte sequence). It is a symptom, not a clue.
 
 ---
 
-## 4b. Session 2 findings (UART capture available)
-
-Grok added a GENI UART driver (`qcom_uart.c`) and `tools/uart-log`, which makes
-this debuggable. It also fixed several real things: `DEPSTARTCFG` resource index
-now in `DEPCMD[31:16]` (was `PAR0`), `ISP_IMI` on the EP0 TRB, a
-`GCC_USB30_PRIM_BCR` pulse, `g_xfer_active` tracking, and an
-`XferNotReady`-driven status stage (§6.1 below — now implemented).
-
-Ruled OUT this session, with evidence — do not re-chase these:
-
-- **Relocation / link-at-0.** `src` printed on-device as `0x40094f8d`
-  = load base `0x40080000` + link offset `0x14f8d`. Descriptor addressing is
-  correct.
-- **Watchdog reset.** `WDT0_EN` at `0xf017000+0x08` reads **0** — ABL hands over
-  with the watchdog DISABLED. A bite would reset, not freeze, anyway.
-  `pet_wdt()` is implemented now but is not load-bearing here.
-- **`dc civac` on the framebuffer.** Was a real hang (Device-mapped memory);
-  `fb_flush_range()` is now a barrier only, since the D-cache is off.
-- **Event-drain loop.** Bounded and correct; `count` decrements properly.
-
-Still true and important:
-
-- **The GENI UART wedges once USB is active.** Every log ends mid-string with
-  `ta:` — a string that exists NOWHERE in the image (verified with `strings`).
-  Use the framebuffer trace (`usb_step()`, text row 22-23) past that point; it
-  is the only channel that survives.
-- **The stall lands in code that cannot stall** — a bounded ≤32-iteration copy
-  loop, and then the gap between two adjacent `usb_step_hex()` calls. Marker
-  granularity says one thing and the code says another, which means something
-  about the execution model is still wrong. That contradiction is the thing to
-  attack next, not the control-transfer logic.
-- `MARK-D` never prints, so the CPU never leaves the 120k-bounded poll loop.
-
-## 5. Bugs already found and fixed — do not re-find these
+## 5. Bugs found and fixed — do not re-find these
 
 1. **A read of an unpowered block hangs the CPU.** Probing `GSNPSID` before
    enabling the GDSC wedged the phone. "Read-only probing is safe" is false on
    this SoC. `qcom_gcc_usb_enable()` must run first, always.
 2. **`SUSPHY` / `ENBLSLPM` must be cleared** in `GUSB2PHYCFG` (bits 6 and 8).
-   The DTS says `snps,dis_u2_susphy_quirk` / `snps,dis_enblslpm_quirk`. With
-   `SUSPHY` set, endpoint commands never complete — `CMDACT` stays set forever.
-3. **`DEVTEN` must be written** or the core posts *no* events at all, while
-   `DSTS` link state still updates. Looks identical to broken DMA. (Bits 10/11
-   are read-only on 3.30a: write `0xC57`, reads back `0x257`.)
+   With `SUSPHY` set, endpoint commands never complete — `CMDACT` stays set.
+3. **`DEVTEN` must be written** or the core posts *no* events, while `DSTS` link
+   state still updates. (Bits 10/11 are read-only on 3.30a: write `0xC57`, reads
+   back `0x257`.)
 4. **QSCRATCH VBUS override is mandatory** (`dwc3-qcom.c`):
-   `SS_PHY_CTRL |= LANE0_PWR_PRESENT(24)`, `HS_PHY_CTRL |= UTMI_OTG_VBUS_VALID(20) | SW_SESSVLD_SEL(28)`.
-   Without it the core never believes a host is attached and never asserts the
-   pull-up, regardless of PHY health. The wrapper node (`usb@4ef8800`) is the
-   *parent* of the core node — easy to miss.
-5. **`DALEPENA` (`0xc720`) must be set** or endpoints do nothing and the armed
-   SETUP TRB never completes.
-6. **`sm6115_phy_cfg` uses `msm8996_regs_layout`, not the v2 layout.**
-   `PORT_TUNE1` is `0x80`, not `0x240`.
-7. **One TRB cannot be shared** between the armed SETUP receive and the data
-   stage — the controller still owns it.
+   `SS_PHY_CTRL |= LANE0_PWR_PRESENT(24)`,
+   `HS_PHY_CTRL |= UTMI_OTG_VBUS_VALID(20) | SW_SESSVLD_SEL(28)`.
+   The wrapper node (`usb@4ef8800`) is the *parent* of the core node.
+5. **`DALEPENA` (`0xc720`) must be set** or endpoints do nothing.
+6. **`sm6115_phy_cfg` uses `msm8996_regs_layout`.** `PORT_TUNE1` is `0x80`.
+7. **One TRB per PHYSICAL endpoint, not one for EP0.** ep0 (OUT) and ep1 (IN)
+   both have descriptors live at once — the data stage runs on ep1 while ep0 is
+   re-armed for the next SETUP. Sharing one TRB meant `ep0_out_start()`
+   overwrote the descriptor ep1 was still using, killing enumeration right after
+   SET_ADDRESS.
 8. **Control transfers need a status stage**; skipping it gives EPROTO (-71).
-9. **Do not re-run full endpoint config on every event.** Linux issues
-   `DEPSTARTCFG` once; on CONNECT_DONE it does only `SETEPCONFIG` with
-   `ACTION_MODIFY` (`2<<30`), and on RESET no endpoint config at all.
-   Re-running it under a live transfer wedges the core.
-10. **`GEVNTCOUNT` is write-to-decrement** — writing 0 clears nothing; read and
-    write the value back.
-11. **`VBAR_EL2` was saved but never set**, so every fault vanished into ABL's
-    torn-down vectors and presented as "the phone stops printing". Now installed.
-12. **The D-cache is ON at handoff** (ABL is UEFI). Originally worked around with
-    `dc civac` in `qcom_fb.c`. `entry.S` now disables the D-cache outright
-    (clean+invalidate by set/way, clear `SCTLR_EL2.C`), so DMA is coherent by
-    construction and no maintenance is needed anywhere.
-13. **Cache maintenance ops themselves can hang** under ABL's page tables — the
-    memory type of our BSS is unknown and `dc` on Device memory is not
-    architecturally guaranteed. This is why #12 is done globally rather than
-    per-buffer.
-14. **Printing is far too slow for the USB path.** `uart_puts_all()` mirrors to
-    `qcom_fb_puts()`, which flushed the whole 10 MB framebuffer (~158k cache
-    ops) per string. USB control transfers have millisecond deadlines
-    (`SET_ADDRESS` status: 50 ms). Use `qcom_fb_puts_at()` (one text row) inside
-    the event path, or nothing.
+9. **Do not re-run full endpoint config on every event.** `DEPSTARTCFG` once;
+   CONNECT_DONE does only `SETEPCONFIG` with `ACTION_MODIFY` (`2<<30`).
+10. **`GEVNTCOUNT` is write-to-decrement** — read and write the value back.
+11. **`VBAR_EL2` was saved but never set.** Now installed. The fault handler
+    also issues a PSCI `SYSTEM_RESET` after printing, because both debug
+    channels die together and "it stopped printing" otherwise cannot
+    distinguish an abort from a stalled bus access. It does not reboot, which
+    is how a bus stall was confirmed over an exception.
+12. **The D-cache is ON at handoff** (ABL is UEFI). `entry.S` now disables it
+    outright (clean+invalidate by set/way, clear `SCTLR_EL2.C`), so DMA is
+    coherent by construction.
+13. **Cache maintenance ops themselves can hang** under ABL's page tables.
+    This is why #12 is global rather than per-buffer.
+14. **Printing is far too slow for the USB path.** `uart_puts_all()` mirrored to
+    `qcom_fb_puts()`, which flushed the whole 10 MB framebuffer per string.
+15. **`DCFG.DEVADDR` must be programmed on the SET_ADDRESS SETUP**, not after
+    the status stage. This is what `dwc3_ep0_set_address()` does; the core
+    completes status at the old address itself. Deferring it failed in a way
+    that reads as a hardware problem: `DCFG` read back the correct `DEVADDR`,
+    the status stage completed, SETUP was re-armed — and the host's request to
+    the new address was simply never delivered. **This was the fix that made it
+    enumerate.**
+16. **`ENDTRANSFER` only when a transfer is actually active.** `queue_trb()`
+    guarded this; `ep0_out_start()` did not.
+17. **`DEPSTARTCFG` for the bulk pair needs resource index 2**, not 0. Index 0
+    restarts the control endpoints' configuration.
+18. **Per-endpoint state must cover all four physical endpoints.**
+    `g_rsc_idx`/`g_xfer_active` were sized 2 and the guards read `ep < 2`, so
+    bulk transfers were silently untracked.
+19. **String descriptors are why `fastboot devices` printed `????????????`.**
+    The host had nothing to print. Not a communication failure.
 
 ---
 
-## 6. Known-wrong / not implemented (ranked, from a driver-source audit)
+## 6. Two live hazards
 
-1. **The status stage is guessed, not event-driven.** dwc3 wants control
-   transfers driven by `XferNotReady` with `DEPEVT_STATUS_CONTROL_STATUS`
-   (`ep0.c:1141-1200`). We infer the direction from the request type instead.
-   `DWC3_DEPCFG_XFER_NOT_READY_EN` (BIT(10)) is now set, but nothing consumes
-   those events. **This is the most likely remaining cause and the first thing
-   to implement.**
-2. **`ENDTRANSFER` handling is new and unproven.** The resource index is now
-   captured from `DEPCMD[22:16]` after `STARTTRANSFER`, and `ENDTRANSFER` is
-   issued before re-arming, but this was added late and never seen working.
-3. **`DEPSTARTCFG` resource index belongs in `DEPCMD[31:16]`**, not `PAR0`.
-   Correct by accident for index 0; wrong if index 2 is ever needed
-   (SET_CONFIGURATION).
-4. **`GCC_USB30_PRIM_BCR` (GCC+`0x1a000`) block reset is never done.**
-   `dwc3-qcom.c:638` asserts it, waits ~10 µs, deasserts, before touching the
-   core. We inherit whatever state ABL left, including possibly host mode.
-5. **QSCRATCH power-event IRQ not masked.** `PWR_EVNT_IRQ_STAT` = QSCRATCH+`0x58`,
-   `PWR_EVNT_IRQ_MASK` = QSCRATCH+`0x5c`. Mask and clear so the wrapper cannot
-   assert into a stale GIC config. (DAIF is masked now, which mitigates this.)
-6. **Endpoint-event `status` field partially ignored.** `DEPEVT_STATUS_BUSERR`
-   is reported; the rest of bits 15:12 and the `parameters` field (31:16) are not.
-7. **`DCFG.NUMP`, `GRXTHRCFG.PKTCNTSEL`** not programmed. Low priority.
-   **Do not** add `GTXFIFOSIZ`/`GRXFIFOSIZ` — `gadget.c:4315` says reset values
-   suffice.
-8. **SMMU never checked.** Believed not to be the problem (event-buffer DMA
-   works through the same StreamID `0x100`), and an SMMU fault would not hang a
-   CPU. If it needs ruling out: read `sGFSR` (GR0+`0x48`) and `sGFSYNR0/1/2`
-   (+`0x50/54/58`) after a run; non-zero with SID `0x100` means bad DMA
-   addresses. GR0 = `0x0c600000`. Do **not** set `sCR0.CLIENTPD` — the display
-   controller streams the framebuffer through this SMMU.
+### 6.1 The verbose UART tracing in `qcom_usb.c` is load-bearing
+
+Removing the per-byte dots and shortening the per-SETUP dump — changes with no
+logic in them at all — **puts the original stall back**, at the first
+GET_DESCRIPTOR:
+
+    [mk] S req=0x8006
+    ta:
+    usb 1-3: device descriptor read/64, error -110
+
+The explicit settle delay before `STARTTRANSFER` (in `queue_trb()`) is not
+sufficient on its own. **The timing dependency this path has is still not
+understood.** The verbose build is the one that works and is what is committed.
+Do not trim it without testing on hardware.
+
+### 6.2 ABL answers the same getvars, so host output alone proves nothing
+
+ABL's fastboot replies `ginkgo` to `getvar:product` and `0.4` to
+`getvar:version`. Identical answers made it impossible to tell which of the two
+was talking, and this cost real time twice in one session: once reading a
+working run as failed, once reading a failed `fastboot boot` (ABL still in
+charge) as success.
+
+Mitigated by answering `MinKernel` and serial `MinKernel-ginkgo`. **The
+device-side UART log remains the authoritative evidence** — only stage0 prints
+`[mk] fastboot: "..."`.
 
 ---
 
-## 7. Build / flash / test
+## 7. Design notes worth keeping
+
+**Fastboot during the menu works only because enumeration finishes first.**
+Control transfers have deadlines the menu's redraw path cannot meet. An attempt
+that removed the poll loop and let the menu own the wait from the start made
+enumeration race the redraws: the status stage missed its deadline,
+`STARTTRANSFER` returned `CmdErr` (st=1), and ep0 stayed wedged through every
+following bus reset. Bulk commands have no such deadline — a slow frame only
+delays a reply the host is willing to wait for.
+
+So the order is: bring up USB → enumerate in the blocking poll loop → POWER →
+menu, which drains USB from `delay_poll()` (the same wall-clock a bare spin
+used to burn).
+
+**The menu's auto-boot countdown is suspended by fastboot activity.**
+`qcom_usb_cmd_count()` bumps per command; the menu resets its ticks when it
+moves. A phone answering commands is not unattended.
+
+---
+
+## 8. Remaining work
+
+1. **The fastboot command set.** Currently only `getvar:version`,
+   `getvar:product`, empty OKAY for unknown variables, FAIL otherwise. The real
+   implementation already exists in `stage0/aarch64/mtk_usb.c` (download, flash,
+   boot, the full getvar set) but is bound to the MediaTek transport via
+   `fastboot_send_response(base, ...)`. **Factor that into a transport-agnostic
+   layer both back ends call — do not make a second copy in the qcom file.**
+2. **The serial is a fixed string.** Both ginkgo units report
+   `MinKernel-ginkgo`, which is fine for one phone on the bench and wrong the
+   moment two are attached. Read the real SoC serial out of SMEM.
+3. **Explain the timing dependency in §6.1**, then trim the tracing.
+4. **Multi-packet bulk transfers.** The OUT buffer is one 512-byte max packet,
+   which covers commands but not `download:` payloads.
+5. Optional: QSCRATCH power-event IRQ mask (`PWR_EVNT_IRQ_STAT` QSCRATCH+`0x58`,
+   `_MASK` +`0x5c`); `DCFG.NUMP`/`GRXTHRCFG.PKTCNTSEL`. **Do not** add
+   `GTXFIFOSIZ`/`GRXFIFOSIZ` — `gadget.c:4315` says reset values suffice.
+
+---
+
+## 9. Build / flash / test
 
 ```sh
 cd ~/Documents/bro/PeacockProject/MinKernel
@@ -287,68 +283,67 @@ rm -rf out/stage0 && make SOC=qcom stage0
 # pack: MUST use the matching phone's boot image for dtb + cmdline
 ./tools/pack-bootimg.sh \
   --kernel out/stage0/mk-stage0.bin \
-  --out out/bootimg/mk-ginkgo-spare.img \
-  --from-stock ~/Documents/skunk/ginkgo/test-harness/boot-ginkgo-test.img
+  --out out/bootimg/mk-ginkgo-dd.img \
+  --from-stock ~/Documents/skunk/ginkgo/dailydriver-backup/boot.img
 
-# flash (this unit ignores `fastboot boot` — flash to boot and reboot)
-fastboot flash boot out/bootimg/mk-ginkgo-spare.img && fastboot reboot
+fastboot boot out/bootimg/mk-ginkgo-dd.img
 ```
 
-Enable USB: set `#define USB_ENABLE 1` in `stage0/qcom/stage0.c` (~line 395).
-
-Host-side check:
+UART capture (`tools/uart-log`, background daemon, live log `/tmp/uart-live.log`):
 
 ```sh
-journalctl -k -n 30 --no-pager | tail -20
+./tools/uart-log mark t1
+fastboot boot out/bootimg/mk-ginkgo-dd.img
+sleep 25                     # do NOT read immediately — see §10
+./tools/uart-log cat t1 | grep -aE "fastboot:|bulk|MARK-"
+```
+
+Verify it is really us:
+
+```sh
+fastboot devices          # MinKernel-ginkgo  -> stage0    |  18002ff0 -> ABL
+fastboot getvar product   # MinKernel         -> stage0    |  ginkgo   -> ABL
 ```
 
 ---
 
-## 8. Device gotchas (these cost hours)
+## 10. Device gotchas (these cost hours)
 
 - **There are two ginkgo phones.**
-  - `18002ff0` — daily driver, custom ROM. `~/Documents/skunk/ginkgo/dailydriver-backup/`
-    and `/tmp/stock-boot.img` both belong to **this** phone.
-  - `ce0568ba` — the spare, used for all testing. Boots
+  - `18002ff0` — daily driver. Pack with
+    `~/Documents/skunk/ginkgo/dailydriver-backup/boot.img`. Supports
+    `fastboot boot`, so its boot partition is never overwritten. **Use this one.**
+  - `ce0568ba` — the spare. Packs with
     `~/Documents/skunk/ginkgo/test-harness/boot-ginkgo-test.img`.
-    **Does not support `fastboot boot`** — it returns OKAY and does nothing.
+    **Does not support `fastboot boot`** — returns OKAY and does nothing.
     Flash to `boot` and reboot instead.
-- **Packing with the wrong phone's dtb** produces an image ABL refuses (Redmi
-  logo → straight back to fastboot) or one that dies partway with no obvious
-  cause. A dead/partial screen right after changing images is a dtb-mismatch
-  suspect *before* it is a code suspect.
-- **The spare has no usable volume buttons** (they need a needle). Gate anything
-  interactive on the **power** key.
-- **`out/stage0` is shared between SoC targets.** `make SOC=mtk` after
-  `make SOC=qcom` will silently reuse qcom objects and report success. Always
-  `rm -rf out/stage0` when switching.
-- The framebuffer text console **wraps to the top** when full — on-screen log
-  ordering cannot be trusted once it fills.
+- **Packing with the wrong phone's dtb** produces an image ABL refuses or one
+  that dies partway with no obvious cause. Suspect a dtb mismatch *before*
+  suspecting code.
+- **Once stage0 is running, `fastboot boot` goes to OUR fastboot**, which does
+  not implement `boot` and fails. Reboot to ABL first.
+- **`uart-log cat` immediately after `fastboot boot` returns a truncated
+  capture**, which reads as "the code died earlier". Wait ~10–25 s.
+- **`out/stage0` is shared between SoC targets.** Always `rm -rf out/stage0`
+  when switching.
+- **The spare has no usable volume buttons.** Gate anything interactive on POWER.
+- The framebuffer text console **wraps to the top** when full.
+- Commit hygiene: no Claude/Anthropic co-author or "Generated with" trailers.
 
 ---
 
-## 9. Where the code lives
+## 11. Where the code lives
 
-    stage0/qcom/qcom_usb.c    dwc3 + PHY + QSCRATCH + EP0 (the incomplete part)
+    stage0/qcom/qcom_usb.c    dwc3 + PHY + QSCRATCH + EP0 + bulk + fastboot responder
     stage0/qcom/qcom_gcc.c    GDSC + branch clocks
-    stage0/qcom/stage0.c      caller; USB_ENABLE, reboot_to_fastboot(), fault handler
+    stage0/qcom/stage0.c      caller; USB_ENABLE, poll loop, reboot, fault handler
     stage0/qcom/entry.S       ARM64 header, EL2 vectors, DAIF mask, D-cache disable
-    stage0/qcom/qcom_spmi.c   PMIC access (read + narrow write path)
-    stage0/qcom/qcom_menu.c   menu state machine (drawing is in stage0/common)
+    stage0/qcom/qcom_menu.c   menu state machine; drains USB in delay_poll()
+    stage0/qcom/qcom_fb.c     framebuffer — KEEP OFF THE USB PATH (§4)
     stage0/common/mk_menu.c   shared menu renderer, both SoCs
+    stage0/aarch64/mtk_usb.c  the full fastboot command set, MTK-bound (§8.1)
+    tools/uart-log            background UART capture daemon
 
-Git: all committed on `master`, nothing pushed.
-
----
-
-## 10. Suggested order of attack
-
-1. Implement the **`XferNotReady`-driven status stage** (§6.1). This is how the
-   controller expects control transfers to be driven and is the most likely
-   reason the data stage never completes.
-2. If it still wedges at `setup`, instrument *inside* `ep0_handle_setup()` with
-   `qcom_fb_puts_at()` (cheap) to find the exact statement — the current trace
-   granularity is too coarse to explain a hang in straight-line C.
-3. Add the `GCC_USB30_PRIM_BCR` reset (§6.4) so the core starts from a known
-   state rather than inheriting ABL's.
-4. Rule the SMMU in or out once, cheaply, by reading `sGFSR` (§6.8).
+Git: committed on `master`, nothing pushed. The USB work is commits
+`d749380`, `a7f1d2a`, `0795bc6`, `0731ef7`, `fb1de7a`, `4aa7b5c`, `888d7ce` —
+each message carries the evidence for its change.

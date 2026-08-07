@@ -443,7 +443,11 @@ void mk_stage0_main(uint64_t fdt_ptr)
 			/* Screen quiet: FB draws miss USB control deadlines. */
 			qcom_fb_set_quiet(1);
 
-			for (tries = 0U; tries < 4000000U; tries++) {
+			/* No iteration limit. This is fastboot: the device stays here until the user
+	 * asks it to leave (POWER), not until an arbitrary counter runs out. The
+	 * old bound expired while the host was still working and dropped the
+	 * session into the menu mid-enumeration. */
+	for (tries = 0U; ; tries++) {
 				int pw;
 
 				/* Liveness. The D-cache is off, so everything runs at

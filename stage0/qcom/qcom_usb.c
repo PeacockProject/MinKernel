@@ -762,8 +762,11 @@ uint32_t qcom_usb_link_state(void)
  * EP0-OUT always returns rsc_idx 0, so zero is NOT "no transfer" — track
  * activity with g_xfer_active. Calling ENDTRANSFER on an idle EP0 was arming
  * SETUP into a broken endpoint (no XferComplete ever arrived). */
-static uint8_t g_rsc_idx[2];
-static uint8_t g_xfer_active[2];
+/* Four physical endpoints now, not two: ep0/ep1 are control OUT/IN, ep2/ep3
+ * are the fastboot bulk OUT/IN pair (USB endpoint 1, both directions).
+ * Physical number is (usb_ep << 1) | is_in. */
+static uint8_t g_rsc_idx[4];
+static uint8_t g_xfer_active[4];
 
 #define DEPCFG_EP_TYPE(n)       (((n) & 0x3U) << 1)
 #define DEPCFG_MAX_PACKET(n)    (((n) & 0x7FFU) << 3)
@@ -784,6 +787,7 @@ static uint8_t g_xfer_active[2];
 #define TRBCTL_CONTROL_STATUS2  TRB_CTRL_TRBCTL(3)  /* 2-stage (no data) */
 #define TRBCTL_CONTROL_STATUS3  TRB_CTRL_TRBCTL(4)  /* 3-stage (with data) */
 #define TRBCTL_CONTROL_DATA     TRB_CTRL_TRBCTL(5)
+#define TRBCTL_NORMAL           TRB_CTRL_TRBCTL(1)
 
 /* TRBs are read by the controller via DMA, so they must be 16-byte aligned and
  * in memory it can reach. */
@@ -821,6 +825,16 @@ typedef struct {
  * armed, the host saw silence at the new address and reset the bus. */
 static dwc3_trb_t g_ep0_trb __attribute__((aligned(64)));   /* ep0: SETUP/STATUS-OUT */
 static dwc3_trb_t g_ep1_trb __attribute__((aligned(64)));   /* ep1: DATA-IN/STATUS-IN */
+static dwc3_trb_t g_ep2_trb __attribute__((aligned(64)));   /* ep2: bulk OUT */
+static dwc3_trb_t g_ep3_trb __attribute__((aligned(64)));   /* ep3: bulk IN  */
+
+/* Fastboot commands are at most 64 bytes, but a bulk OUT transfer must be a
+ * multiple of the 512-byte max packet or the core reports a short-packet
+ * error, so the receive buffer is one full packet. */
+#define BULK_MPS        512U
+static uint8_t g_bulk_out_buf[BULK_MPS] __attribute__((aligned(64)));
+static uint8_t g_bulk_in_buf[BULK_MPS] __attribute__((aligned(64)));
+static uint8_t g_bulk_ready;
 static uint8_t g_ep0_trb_pad[48] __attribute__((used));
 static uint8_t g_setup_buf[64] __attribute__((aligned(64)));
 static uint8_t g_ep0_data[256] __attribute__((aligned(64)));
@@ -945,17 +959,17 @@ static void queue_trb(uint32_t ep, dwc3_trb_t *trb, const void *buf,
 	}
 
 	/* Never STARTTRANSFER over a live transfer on this ep. */
-	if (ep < 2U && g_xfer_active[ep] != 0U) {
+	if (ep < 4U && g_xfer_active[ep] != 0U) {
 		ep0_end_transfer(ep);
 	}
 
 	if (dep_cmd(ep, DEPCMD_STARTTRANSFER,
 	            (uint32_t)(((uint64_t)(uintptr_t)trb) >> 32),
-	            (uint32_t)((uint64_t)(uintptr_t)trb), 0U) && ep < 2U) {
+	            (uint32_t)((uint64_t)(uintptr_t)trb), 0U) && ep < 4U) {
 		g_rsc_idx[ep] = (uint8_t)DEPCMD_GET_RSC_IDX(
 			r32(DWC3_BASE + DWC3_DEP_BASE(ep) + DEPCMD));
 		g_xfer_active[ep] = 1U;
-	} else if (ep < 2U) {
+	} else if (ep < 4U) {
 		g_xfer_active[ep] = 0U;
 		uart_puts_all("[mk] usb: STARTTRANSFER failed ep=");
 		uart_put_hex64(ep);
@@ -965,7 +979,7 @@ static void queue_trb(uint32_t ep, dwc3_trb_t *trb, const void *buf,
 
 static void ep0_end_transfer(uint32_t ep)
 {
-	if (ep >= 2U || g_xfer_active[ep] == 0U) {
+	if (ep >= 4U || g_xfer_active[ep] == 0U) {
 		return;
 	}
 	(void)dep_cmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM |
@@ -973,6 +987,11 @@ static void ep0_end_transfer(uint32_t ep)
 	g_rsc_idx[ep] = 0U;
 	g_xfer_active[ep] = 0U;
 }
+
+void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len);
+
+static void bulk_ep_init(void);
+static void bulk_out_arm(void);
 
 static void ep0_out_start(void)
 {
@@ -1104,6 +1123,16 @@ static void ep0_handle_setup(void)
 		uart_puts_all("[mk] usb: addr now 0x");
 		uart_put_hex64(wval & 0x7FU);
 		uart_puts_all("\r\n");
+	} else if (breq == 9U) {                /* SET_CONFIGURATION */
+		/* Bring the bulk pair up here, before the status stage. The
+		 * host may start sending a fastboot command as soon as it sees
+		 * status complete, so the OUT transfer has to be armed first. */
+		uart_puts_all("[mk] usb: SET_CONFIG cfg=0x");
+		uart_put_hex64(wval & 0xFFU);
+		uart_puts_all("\r\n");
+		if ((wval & 0xFFU) != 0U) {
+			bulk_ep_init();
+		}
 	}
 
 	if (g_three_stage != 0U && src != 0 && g_ep0_expect_in != 0U) {
@@ -1202,6 +1231,137 @@ static void ep0_complete_status(void)
 	ep0_out_start();
 }
 
+/* Arm a bulk OUT transfer so the host's next fastboot command has somewhere to
+ * land. Re-armed after every completed command. */
+static void bulk_out_arm(void)
+{
+	queue_trb(2U, &g_ep2_trb, g_bulk_out_buf, BULK_MPS, TRBCTL_NORMAL);
+}
+
+void qcom_usb_bulk_send(const void *buf, uint32_t len);
+
+void qcom_usb_bulk_send(const void *buf, uint32_t len)
+{
+	uint32_t i;
+	const uint8_t *p = (const uint8_t *)buf;
+
+	if (len > BULK_MPS) {
+		len = BULK_MPS;
+	}
+	for (i = 0U; i < len; i++) {
+		g_bulk_in_buf[i] = p[i];
+	}
+	queue_trb(3U, &g_ep3_trb, g_bulk_in_buf, len, TRBCTL_NORMAL);
+}
+
+/* SET_CONFIGURATION: bring up the fastboot bulk pair.
+ *
+ * Physical endpoints 2 and 3 are USB endpoint 1 OUT and IN -- the two the
+ * config descriptor advertises (0x01 and 0x81), bulk, 512 bytes at high speed.
+ * DEPSTARTCFG carries resource index 2 for the non-EP0 configuration
+ * (gadget.c:553: XferRscIdx 2 for anything past the control endpoints); using 0
+ * here would restart the control endpoints' configuration instead. */
+static void bulk_ep_init(void)
+{
+	uint32_t p0 = DEPCFG_EP_TYPE(2U) | DEPCFG_MAX_PACKET(BULK_MPS) |
+	              DEPCFG_ACTION_INIT;
+	uint32_t p1 = DEPCFG_XFER_COMPLETE_EN | DEPCFG_XFER_NOT_READY_EN;
+
+	if (g_bulk_ready != 0U) {
+		return;
+	}
+
+	(void)dep_cmd(2U, DEPCMD_DEPSTARTCFG | DEPCMD_PARAM(2U), 0U, 0U, 0U);
+
+	/* OUT first. TX FIFO number applies to IN endpoints only; ep3 uses
+	 * FIFO 1 (dep->number >> 1). */
+	(void)dep_cmd(2U, DEPCMD_SETEPCONFIG, p0,
+	              p1 | DEPCFG_EP_NUMBER(2U), 0U);
+	(void)dep_cmd(3U, DEPCMD_SETEPCONFIG, p0 | DEPCFG_FIFO_NUMBER(1U),
+	              p1 | DEPCFG_EP_NUMBER(3U), 0U);
+
+	(void)dep_cmd(2U, DEPCMD_SETTRANSFRESOURCE, 1U, 0U, 0U);
+	(void)dep_cmd(3U, DEPCMD_SETTRANSFRESOURCE, 1U, 0U, 0U);
+
+	/* Keep ep0/ep1 enabled -- this is a read-modify-write, not a reset. */
+	w32(DWC3_BASE + DWC3_DALEPENA,
+	    r32(DWC3_BASE + DWC3_DALEPENA) | (1U << 2) | (1U << 3));
+
+	g_bulk_ready = 1U;
+	uart_puts_all("[mk] usb: bulk endpoints up\r\n");
+	bulk_out_arm();
+}
+
+/* Minimal fastboot command handling.
+ *
+ * The protocol is plain text over the bulk pair: the host writes a command,
+ * the device replies with a 4-byte tag plus payload -- OKAY, INFO, FAIL or
+ * DATA. Enough is implemented here to prove the endpoints work end to end;
+ * the real command set belongs above this layer.
+ */
+static int cmd_is(const uint8_t *buf, uint32_t len, const char *pfx)
+{
+	uint32_t i = 0U;
+
+	while (pfx[i] != '\0') {
+		if (i >= len || buf[i] != (uint8_t)pfx[i]) {
+			return 0;
+		}
+		i++;
+	}
+	return 1;
+}
+
+static void fb_reply(const char *tag, const char *msg)
+{
+	uint8_t out[BULK_MPS];
+	uint32_t n = 0U;
+	uint32_t i;
+
+	for (i = 0U; i < 4U && tag[i] != '\0'; i++) {
+		out[n++] = (uint8_t)tag[i];
+	}
+	if (msg != 0) {
+		for (i = 0U; msg[i] != '\0' && n < BULK_MPS; i++) {
+			out[n++] = (uint8_t)msg[i];
+		}
+	}
+	qcom_usb_bulk_send(out, n);
+}
+
+void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
+{
+	uint32_t i;
+
+	{
+		/* uart_puts_all() is the only sink available, so NUL-terminate
+		 * a bounded copy rather than emitting byte by byte. */
+		char cmd[65];
+		uint32_t n = (len > 64U) ? 64U : len;
+
+		for (i = 0U; i < n; i++) {
+			cmd[i] = (buf[i] >= 0x20U && buf[i] < 0x7FU)
+			         ? (char)buf[i] : '.';
+		}
+		cmd[n] = '\0';
+		uart_puts_all("[mk] fastboot: \"");
+		uart_puts_all(cmd);
+		uart_puts_all("\"\r\n");
+	}
+
+	if (cmd_is(buf, len, "getvar:version")) {
+		fb_reply("OKAY", "0.4");
+	} else if (cmd_is(buf, len, "getvar:product")) {
+		fb_reply("OKAY", "ginkgo");
+	} else if (cmd_is(buf, len, "getvar:")) {
+		/* Unknown variable: an empty OKAY is the protocol's "no value",
+		 * which fastboot renders as a blank rather than an error. */
+		fb_reply("OKAY", "");
+	} else {
+		fb_reply("FAIL", "not implemented in stage0");
+	}
+}
+
 void qcom_usb_handle_event(uint32_t evt)
 {
 	if ((evt & 1U) != 0U) {
@@ -1210,6 +1370,13 @@ void qcom_usb_handle_event(uint32_t evt)
 		usb_step("devevt");
 		if (type == 1U) {               /* USB RESET */
 			uart_puts_all("[mk] usb: BUS RESET\r\n");
+			/* The configuration is gone; the host must
+			 * SET_CONFIGURATION again before the bulk pair is
+			 * usable. Leaving g_bulk_ready set would skip the
+			 * re-init and arm transfers on dead endpoints. */
+			g_bulk_ready = 0U;
+			g_xfer_active[2] = 0U;
+			g_xfer_active[3] = 0U;
 			/* Always rebuild SETUP after bus reset. Do NOT clear
 			 * g_xfer_active before ep0_out_start — that skips
 			 * ENDTRANSFER and the following STARTTRANSFER fails
@@ -1273,7 +1440,7 @@ void qcom_usb_handle_event(uint32_t evt)
 		}
 
 		/* XferComplete retires the active transfer on this physical ep. */
-		if (ep < 2U) {
+		if (ep < 4U) {
 			g_xfer_active[ep] = 0U;
 			g_rsc_idx[ep] = 0U;
 		}
@@ -1289,6 +1456,23 @@ void qcom_usb_handle_event(uint32_t evt)
 				usb_step("st-done");
 				ep0_complete_status();
 			}
+		} else if (ep == 2U) {
+			/* Bulk OUT complete: a fastboot command arrived. TRB
+			 * size counts DOWN from the requested length, so the
+			 * byte count is what was not transferred subtracted
+			 * from the buffer size. */
+			uint32_t got;
+
+			dma_inval(&g_ep2_trb, sizeof(g_ep2_trb));
+			dma_inval(g_bulk_out_buf, BULK_MPS);
+			got = BULK_MPS - (g_ep2_trb.size & 0xFFFFFFU);
+			uart_puts_all("[mk] usb: bulk OUT len=0x");
+			uart_put_hex64(got);
+			uart_puts_all("\r\n");
+			qcom_usb_bulk_rx(g_bulk_out_buf, got);
+			bulk_out_arm();
+		} else if (ep == 3U) {
+			uart_puts_all("[mk] usb: bulk IN done\r\n");
 		} else if (ep == 1U) {
 			if (g_ep0_state == EP0_DATA_IN) {
 				/* Data complete → wait for XferNotReady(STATUS).

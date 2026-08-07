@@ -25,6 +25,7 @@
  */
 
 #include "qcom_menu.h"
+#include "qcom_usb.h"
 #include "qcom_fb.h"
 #include "qcom_keys.h"
 #include "qcom_uart.h"
@@ -168,11 +169,25 @@ static void draw_menu(uint32_t sel, uint32_t left, int counting, int full)
 /* One polling interval. Deliberately short: with caches off this is already
  * far slower than the iteration count suggests, and the point is to sample the
  * keys often enough to catch a real press. */
+/* The inter-key delay is also where fastboot gets serviced.
+ *
+ * Leaving the menu used to mean leaving USB unattended: the controller stays
+ * running, so the host still SEES the device and `fastboot devices` lists it,
+ * but nothing drains the event buffer and every command times out. Draining
+ * here costs the same wall-clock as the bare spin this replaces -- each pass
+ * is a register read.
+ *
+ * This works because enumeration has already finished by the time the menu
+ * opens. Control transfers have deadlines the menu's redraws cannot meet (an
+ * earlier attempt that enumerated while the menu was drawing wedged ep0 with
+ * CmdErr on the status stage). Bulk commands have no such deadline -- a slow
+ * frame delays a reply the host is willing to wait for. */
 static void delay_poll(void)
 {
-	volatile uint32_t i;
-	for (i = 0U; i < 60000U; i++) {
-		/* spin */
+	uint32_t i;
+
+	for (i = 0U; i < 2000U; i++) {
+		(void)qcom_usb_poll_events();
 	}
 }
 

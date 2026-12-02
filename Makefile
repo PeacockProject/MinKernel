@@ -81,7 +81,15 @@ DEVICE ?= oppo-a16
 DEVICE_PROFILE_MK := devices/$(DEVICE)/profile.mk
 BOOTIMG_OUT_DIR := out/bootimg
 BOOTIMG_NOKERNEL := $(BOOTIMG_OUT_DIR)/mk-$(DEVICE)-boot.img
+# Qualcomm ABL loads stage0 itself as the boot payload; there is no separate
+# kernel_payload. MediaTek packs the gzipped kpayload as the boot kernel.
+ifeq ($(SOC),qcom)
+BOOTIMG_STAGE0 := stage0
+BOOTIMG_KERNEL_PAYLOAD ?= $(STAGE0_BIN)
+else
+BOOTIMG_STAGE0 := stage0-kpayload
 BOOTIMG_KERNEL_PAYLOAD ?= $(STAGE0_KPAYLOAD_GZ)
+endif
 PACK_BOOTIMG ?= ./tools/pack-bootimg.sh
 
 ifneq ("$(wildcard $(DEVICE_PROFILE_MK))","")
@@ -163,7 +171,7 @@ $(STAGE0_BIN): $(STAGE0_ELF)
 
 stage0-kpayload: $(STAGE0_KPAYLOAD_ELF) $(STAGE0_KPAYLOAD_BIN) $(STAGE0_KPAYLOAD_GZ)
 
-bootimg-nokernel: stage0-kpayload | $(BOOTIMG_OUT_DIR)
+bootimg-nokernel: $(BOOTIMG_STAGE0) | $(BOOTIMG_OUT_DIR)
 	$(PACK_BOOTIMG) --device "$(DEVICE)" --kernel "$(BOOTIMG_KERNEL_PAYLOAD)" --out "$(BOOTIMG_NOKERNEL)"
 	@echo "bootimg-nokernel: $(BOOTIMG_NOKERNEL)"
 

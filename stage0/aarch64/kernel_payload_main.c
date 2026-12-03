@@ -149,9 +149,6 @@
 #endif
 
 static uint64_t g_peacock_boot_lba;
-static uint64_t g_peacock_boot_count;
-static uint64_t g_peacock_root_lba;
-static uint64_t g_peacock_root_count;
 static uint8_t g_msdc_dma_sector_buf[512] __attribute__((aligned(64)));
 static int g_peacock_boot_found;
 static int g_peacock_root_found;
@@ -2112,9 +2109,6 @@ static void discover_peacock_partitions(void)
 	uint64_t root_count;
 
 	g_peacock_boot_lba = 0U;
-	g_peacock_boot_count = 0U;
-	g_peacock_root_lba = 0U;
-	g_peacock_root_count = 0U;
 	g_peacock_boot_found = 0;
 	g_peacock_root_found = 0;
 
@@ -2160,7 +2154,6 @@ static void discover_peacock_partitions(void)
 	    (MK_DEVICE_ROOT_LABEL == 0 || root_lba != 0U)) {
 		if (boot_lba != 0U) {
 			g_peacock_boot_lba = boot_lba;
-			g_peacock_boot_count = boot_count;
 			g_peacock_boot_found = 1;
 			uart_puts_all("[mk] boot label top-level ");
 			uart_puts_all(MK_DEVICE_BOOT_LABEL);
@@ -2171,8 +2164,6 @@ static void discover_peacock_partitions(void)
 			uart_puts_all("\r\n");
 		}
 		if (root_lba != 0U) {
-			g_peacock_root_lba = root_lba;
-			g_peacock_root_count = root_count;
 			g_peacock_root_found = 1;
 			uart_puts_all("[mk] root label top-level ");
 			uart_puts_all(MK_DEVICE_ROOT_LABEL);
@@ -2249,7 +2240,6 @@ static void discover_peacock_partitions(void)
 		root_count = child_root_count;
 		if (boot_lba != 0U) {
 			g_peacock_boot_lba = boot_lba;
-			g_peacock_boot_count = boot_count;
 			g_peacock_boot_found = 1;
 			uart_puts_all("[mk] boot label nested ");
 			uart_puts_all(MK_DEVICE_BOOT_LABEL);
@@ -2262,8 +2252,6 @@ static void discover_peacock_partitions(void)
 			uart_puts_all("\r\n");
 		}
 		if (root_lba != 0U) {
-			g_peacock_root_lba = root_lba;
-			g_peacock_root_count = root_count;
 			g_peacock_root_found = 1;
 			uart_puts_all("[mk] root label nested ");
 			uart_puts_all(MK_DEVICE_ROOT_LABEL);

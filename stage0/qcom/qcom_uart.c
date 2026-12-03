@@ -23,6 +23,7 @@
 
 #include "qcom_uart.h"
 #include "qcom_fb.h"
+#include "qcom_compat.h"
 
 #include <stdint.h>
 
@@ -388,6 +389,7 @@ void uart_puts_all(const char *s)
 	if (s == 0) {
 		return;
 	}
+	mk_log_put(s);
 	qcom_fb_puts(s);
 	if (!g_uart_ok) {
 		return;

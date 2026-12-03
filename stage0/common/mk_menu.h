@@ -11,11 +11,12 @@
  * one of them is touched, so the drawing is here and the SoC code supplies only
  * a surface.
  *
- * Everything below is plain pixel work against a 32bpp linear framebuffer: no
- * MMIO, no display controller, nothing platform-specific. The caller resolves
- * where the framebuffer is and how wide a line is — that part legitimately
- * differs (MediaTek reads it out of the OVL registers, Qualcomm inherits ABL's
- * simplefb) — and everything after that is shared.
+ * Everything below is plain pixel work against a linear framebuffer: no MMIO,
+ * no display controller, nothing platform-specific. The caller resolves where
+ * the framebuffer is, how wide a line is and how many BYTES a pixel is — that
+ * part legitimately differs (MediaTek reads it out of the OVL registers,
+ * Qualcomm inherits ABL's simplefb, which is 32bpp on ginkgo but 24bpp on
+ * daisy) — and everything after that is shared.
  */
 
 typedef struct {
@@ -23,6 +24,7 @@ typedef struct {
 	uint32_t stride;        /* bytes per line, NOT pixels        */
 	uint32_t width;         /* visible pixels per line           */
 	uint32_t height;        /* visible lines                     */
+	uint32_t bpp;           /* BYTES per pixel: 3 or 4           */
 } mk_menu_surface_t;
 
 /* Labels are a 2D char array, NOT an array of pointers, and that is load-bearing.

@@ -10,6 +10,10 @@
  * Does not return on success. Returns on failure.
  */
 void mk_boot_linux(uint64_t fdt_ptr, uint64_t boot_lba);
+
+/* Load kernel/initrd/FDT but stop before the jump. Returns 1 when everything
+ * was ready. Keeps USB alive; used to diagnose a chainload that resets. */
+int mk_boot_linux_dryrun(uint64_t fdt_ptr, uint64_t boot_lba);
 void mk_boot_linux_override_kernel(uint64_t fdt_ptr, uint64_t boot_lba,
 				   const uint8_t *kernel_buf,
 				   uint32_t kernel_size);

@@ -49,9 +49,56 @@ void mk_ui_boot_status(const char *msg);
  * symptom is a spontaneous reset partway through decompressing the kernel). */
 void pet_wdt(void);
 
+/* Boot-progress breadcrumbs in IMEM. They survive a reset, so after a failed
+ * chainload the next MK boot can report the last stage reached even though the
+ * RAM log ring is gone. No-op on SoCs where IMEM is not mapped at this
+ * address. */
+void mk_boot_mark(uint32_t stage);
+void mk_boot_mark_detail(uint32_t value);
+
+/* The DTB pointer ABL handed to stage0, stored for USB console commands that
+ * need to dry-run the boot path. */
+uint64_t mk_stage0_fdt_ptr(void);
+
 /* Console helpers mk_boot.c uses by these names. */
 void uart_puthex64_all(uint64_t v);
 void uart_quiesce_for_linux(void);
 
-#endif /* QCOM_COMPAT_H */
 uint32_t mk_wdt_enabled(void);
+
+/* Set the PMIC restart reason and reset into ABL's fastboot. Shared with the
+ * menu's recovery path and exposed over USB ("oem reboot-bootloader") so a
+ * test cycle does not need a physical key combination. */
+void mk_reboot_to_fastboot(void);
+
+/* Split pieces of the above, exposed for bring-up:
+ *  - mk_set_fastboot_reason() writes the reason and returns 1 only if the PMIC
+ *    readback matches, without resetting.
+ *  - mk_set_fastboot_reason_shift() is the same with an explicit PON encoding,
+ *    so GEN1 (shift 2) and GEN2 (shift 1) can both be tried on one device.
+ *  - mk_pon_read()/mk_imem_reason() read the state ABL left behind.
+ *  - mk_reset_pshold()/mk_reset_psci() are the two reset paths, so they can be
+ *    tried independently from fastboot.
+ *  - mk_reset_pshold_cfg() programs the PMIC reset type first (MSM8953). */
+int mk_set_fastboot_reason(void);
+int mk_set_fastboot_reason_shift(unsigned shift, unsigned mask);
+int mk_pon_read(uint16_t addr, uint8_t *out);
+uint32_t mk_imem_reason(void);
+void mk_reset_pshold(void);
+void mk_reset_pshold_cfg(uint8_t type);
+void mk_reset_psci(void);
+
+/* Boot-partition diagnostics shared between stage0.c and the USB command set. */
+int mk_find_boot_partition(uint64_t *out_lba);
+void mk_bootinfo_dump(uint64_t boot_lba);
+
+/* --- console ring ---------------------------------------------------------
+ * Every byte written to the console is also kept here, so a boot with no
+ * working UART can still be read back over USB fastboot ("fastboot oem log").
+ * The buffer is a ring: once it fills, the oldest bytes are overwritten. */
+#define MK_LOG_RING_SIZE 16384U
+void mk_log_put(const char *s);
+uint32_t mk_log_total(void);
+uint32_t mk_log_read(uint32_t off, char *dst, uint32_t max);
+
+#endif /* QCOM_COMPAT_H */

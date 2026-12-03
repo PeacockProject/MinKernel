@@ -28,6 +28,7 @@
 #include "qcom_usb.h"
 #include "qcom_fb.h"
 #include "qcom_keys.h"
+#include "qcom_compat.h"
 #include "qcom_uart.h"
 #include "mk_menu.h"
 
@@ -149,7 +150,8 @@ static void draw_menu(uint32_t sel, uint32_t left, int counting, int full)
 	mk_menu_surface_t surf;
 	mk_menu_model_t model;
 
-	qcom_fb_surface(&surf.fb, &surf.stride, &surf.width, &surf.height);
+	qcom_fb_surface(&surf.fb, &surf.stride, &surf.width, &surf.height,
+	                &surf.bpp);
 
 	model.title = "PeacockOS bootloader";
 	model.items = MENU_TEXT;
@@ -198,7 +200,8 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 	uint32_t sel = 0U;
 	uint32_t ticks = 0U;
 	uint32_t iter = 0U;
-	int counting = (timeout_ticks > 0U);
+	int counting = (timeout_ticks > 0U) &&
+	               (timeout_ticks != QCOM_MENU_NO_AUTOBOOT);
 	int prev_up = 0;
 	int prev_dn = 0;
 	int prev_pw = 0;
@@ -214,7 +217,8 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 	{
 		/* Logo once, not per frame: ~930k uncached pixel writes. */
 		mk_menu_surface_t bg;
-		qcom_fb_surface(&bg.fb, &bg.stride, &bg.width, &bg.height);
+		qcom_fb_surface(&bg.fb, &bg.stride, &bg.width, &bg.height,
+		                &bg.bpp);
 		mk_menu_draw_background(&bg);
 		qcom_fb_flush();
 	}
@@ -229,11 +233,26 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 		int redraw = 0;
 		int tick_only = 0;
 
+		/* The menu can sit here for a long time (30k ticks on a
+		 * device without a USB backend), and repainting the card is a
+		 * lot of uncached stores. Pet the APSS watchdog once per tick
+		 * so a menu left on screen is not cut short by a bite. */
+		pet_wdt();
+
 		/* Poll far more often than we repaint — see the note at the top. */
 		for (p = 0U; p < POLLS_PER_FRAME; p++) {
 			int up;
 			int dn;
 			int pw;
+
+#if defined(MK_DEVICE_HAS_FASTBOOT_USB)
+			/* The menu owns USB after enumeration, so "oem boot"
+			 * arrives here, not in the fastboot window. */
+			if (qcom_usb_boot_requested()) {
+				uart_puts_all("[mk] menu: boot requested via USB\r\n");
+				return MENU_BOOT_PEACOCK;
+			}
+#endif
 
 			if (iter == 0U) { MARK(7U, 'H'); }
 			up = qcom_key_volup_held();

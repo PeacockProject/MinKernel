@@ -36,10 +36,14 @@
  */
 
 #include "qcom_usb.h"
+#include "qcom_soc.h"
 #include "qcom_uart.h"
 #include "qcom_gcc.h"
 #include "qcom_fb.h"
 #include "qcom_compat.h"
+#include "qcom_storage.h"
+#include "mk_ext2.h"
+#include "mk_boot.h"
 
 /* Lightweight in-flight trace.
  *
@@ -91,7 +95,16 @@ uint32_t qcom_usb_last_step(void);
 
 uint32_t qcom_usb_last_step(void)
 {
+#if defined(MK_SOC_MSM8953)
+	/* Do NOT touch 0x0C1256A0 here: that is trinket's IMEM. On msm8953
+	 * the address does not decode, and reading it raises a synchronous
+	 * external abort (ESR 0x96000010, DFSC 0x10, FAR 0xC1256A0) before
+	 * USB probing even starts. mark_step() is disabled, so there is no
+	 * stamp to read back on either SoC anyway. */
+	return 0U;
+#else
 	return *(volatile uint32_t *)IMEM_MK_STEP;
+#endif
 }
 
 static void trace(uint32_t tag, uint32_t val)
@@ -168,9 +181,11 @@ static void usb_step(const char *what)
 	(void)what;  /* see usb_step_hex(): the framebuffer is off-limits here */
 }
 
-#define DWC3_BASE          0x04E00000UL
-#define QSCRATCH_BASE      0x04EF8800UL
-#define QUSB2_PHY_BASE     0x01613000UL
+/* Per-SoC addresses live in qcom_soc.h; the controller/wrapper register
+ * offsets are the same Synopsys/Qualcomm layout on both parts. */
+#define DWC3_BASE          QCOM_USB_DWC3_BASE
+#define QSCRATCH_BASE      QCOM_USB_QSCRATCH_BASE
+#define QUSB2_PHY_BASE     QCOM_USB_QUSB2_PHY_BASE
 
 /* Global registers, offsets straight out of drivers/usb/dwc3/core.h. */
 #define DWC3_GCTL          0xC110
@@ -299,6 +314,7 @@ int qcom_usb_probe(void)
 		return 0;
 	}
 
+#if !defined(MK_SOC_MSM8953)
 	/* SMMU state for OUR stream, printed while the UART still works.
 	 *
 	 * The phone HARD-RESETS during USB (ABL logs PONReason HARD_RESET), which
@@ -372,8 +388,11 @@ int qcom_usb_probe(void)
 
 		}
 	}
+#endif /* !MK_SOC_MSM8953 — msm8953 dwc3 has no iommus in its DTS */
 
-	uart_puts_all("[mk] usb: probing dwc3 at 0x04e00000\r\n");
+	uart_puts_all("[mk] usb: probing dwc3 at 0x");
+	uart_put_hex64(DWC3_BASE);
+	uart_puts_all("\r\n");
 
 	id = r32(DWC3_BASE + DWC3_GSNPSID);
 	uart_puts_all("[mk] usb: GSNPSID=0x");
@@ -411,11 +430,15 @@ int qcom_usb_probe(void)
 	uart_put_hex64(r32(QSCRATCH_BASE));
 	uart_puts_all("\r\n");
 
+#if !defined(MK_SOC_MSM8953)
 	/* PHY registers are only meaningful once its own clocks are up; reading
-	 * is still safe and a plausible value is a good sign. */
+	 * is still safe on SM6125 and a plausible value is a good sign. On
+	 * MSM8953 the AHB2PHY bridge is not open until qcom_usb_phy_init()
+	 * configures it, so the first PHY access belongs there. */
 	uart_puts_all("[mk] usb: QUSB2 PHY+0x00=0x");
 	uart_put_hex64(r32(QUSB2_PHY_BASE));
 	uart_puts_all("\r\n");
+#endif
 
 	return 1;
 }
@@ -466,9 +489,8 @@ int qcom_usb_probe(void)
 #define QUSB2_FREEZIO_N        (1U << 1)
 #define QUSB2_POWER_DOWN       (1U << 0)
 
-/* GCC_QUSB2PHY_PRIM_BCR, gcc-sm6125.c: block reset, assert then release. */
-#define GCC_BASE_ADDR          0x01400000UL
-#define GCC_QUSB2PHY_PRIM_BCR  0x1C000
+/* Block reset lives in GCC on both SoCs; only the offset differs
+ * (gcc-sm6125.c GCC_QUSB2PHY_PRIM_BCR vs gcc-msm8953.c GCC_QUSB2_PHY_BCR). */
 
 static void udelay_rough(uint32_t us)
 {
@@ -481,46 +503,128 @@ static void udelay_rough(uint32_t us)
 
 int qcom_usb_phy_init(void)
 {
-	uint32_t pll_test;
 	uint32_t i;
 
 	uart_puts_all("[mk] usb: initialising QUSB2 PHY\r\n");
 
-	/* Block reset. */
-	w32(GCC_BASE_ADDR + GCC_QUSB2PHY_PRIM_BCR, 1U);
+	/* Block reset: assert, wait, release. */
+	w32(QCOM_GCC_BASE + QCOM_GCC_QUSB2_PHY_BCR, 1U);
 	udelay_rough(100U);
-	w32(GCC_BASE_ADDR + GCC_QUSB2PHY_PRIM_BCR, 0U);
+	w32(QCOM_GCC_BASE + QCOM_GCC_QUSB2_PHY_BCR, 0U);
 	udelay_rough(100U);
 
-	/* Disable the PHY while it is configured. */
-	w32(QUSB2_PHY_BASE + QUSB2_PORT_POWERDOWN,
-	    r32(QUSB2_PHY_BASE + QUSB2_PORT_POWERDOWN) |
-	    (QUSB2_CLAMP_N_EN | QUSB2_FREEZIO_N | QUSB2_POWER_DOWN));
+#if defined(MK_SOC_MSM8953)
+	{
+		uint32_t tcsr;
+		uint32_t pll_test;
 
-	/* has_pll_test: keep the reset value so the clock-scheme bit can be
-	 * applied to it later rather than to a half-written register. */
-	pll_test = r32(QUSB2_PHY_BASE + QUSB2_PLL_TEST);
+		/* The PHY hangs off AHB2PHY on MSM8953. Open the bridge before
+		 * any PHY register access; lk2nd's qusb2_phy_reset() writes
+		 * 0x11 right after the block reset. */
+		w32(QCOM_USB_AHB2PHY_TOP_CFG, QCOM_USB_AHB2PHY_WAIT_STATE);
 
-	/* sm6115_init_tbl, verbatim. */
-	w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE1, 0xF8U);
-	w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE2, 0x53U);
-	w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE3, 0x81U);
-	w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE4, 0x17U);
-	w32(QUSB2_PHY_BASE + QUSB2_PLL_TUNE, 0x30U);
-	w32(QUSB2_PHY_BASE + QUSB2_PLL_USER_CTL1, 0x79U);
-	w32(QUSB2_PHY_BASE + QUSB2_PLL_USER_CTL2, 0x21U);
-	w32(QUSB2_PHY_BASE + QUSB2_PORT_TEST2, 0x14U);
-	w32(QUSB2_PHY_BASE + QUSB2_PLL_AUTOPGM_CTL1, 0x9FU);
-	w32(QUSB2_PHY_BASE + QUSB2_PLL_PWR_CTRL, 0x00U);
+		/* Both must have bit 0 set: phy_cfg_ahb clocks the register
+		 * window, qusb_ref is the PHY reference clock. */
+		uart_puts_all("[mk] usb: gcc phy_ahb=0x");
+		uart_put_hex64(r32(QCOM_GCC_BASE + QCOM_GCC_USB_PHY_CFG_AHB_CBCR));
+		uart_puts_all(" qusb_ref=0x");
+		uart_put_hex64(r32(QCOM_GCC_BASE + QCOM_GCC_QUSB_REF_CBCR));
+		uart_puts_all(" ahb2phy=0x");
+		uart_put_hex64(r32(QCOM_USB_AHB2PHY_TOP_CFG));
+		uart_puts_all("\r\n");
 
-	/* Enable the PHY: clear POWER_DOWN only, leaving the other bits. */
-	w32(QUSB2_PHY_BASE + QUSB2_PORT_POWERDOWN,
-	    r32(QUSB2_PHY_BASE + QUSB2_PORT_POWERDOWN) & ~QUSB2_POWER_DOWN);
-	udelay_rough(150U);
+		/* msm8953 branch of lk2nd's qusb2_phy_reset(): 0x23 is
+		 * CLAMP_N_EN | FREEZIO_N | POWER_DOWN. Linux saves PLL_TEST
+		 * before configuration so the ref-clock bit can be applied
+		 * to the reset value rather than to a half-written reg. */
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_POWERDOWN, 0x23U);
+		pll_test = r32(QUSB2_PHY_BASE + QUSB2_PLL_TEST);
 
-	/* se_clk_scheme_default is true for sm6115, so single-ended ref clock. */
-	pll_test |= QUSB2_CLK_REF_SEL;
-	w32(QUSB2_PHY_BASE + QUSB2_PLL_TEST, pll_test);
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE1, 0xF8U);
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE2, 0xB3U);
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE3, 0x83U);
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE4, 0xC0U);
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_TUNE, 0x30U);
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_USER_CTL1, 0x79U);
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_USER_CTL2, 0x21U);
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_TEST2, 0x14U);
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_AUTOPGM_CTL1, 0x9FU);
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_PWR_CTRL, 0x00U);
+
+		/* Enable the PHY: clear POWER_DOWN, keep CLAMP_N_EN -> 0x22. */
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_POWERDOWN, 0x22U);
+		udelay_rough(150U);
+
+		/* The reference-clock scheme is board-dependent. 0x193F044 is
+		 * tcsr_phy_clk_scheme_sel in msm8953.dtsi; bit 0 set means
+		 * single-ended (drive PLL_TEST.CLK_REF_SEL), clear means
+		 * differential (leave it clear). lk2nd reads this exact bit;
+		 * hardcoding single-ended is only safe on boards that use it. */
+		tcsr = r32(0x0193F044UL);
+		uart_puts_all("[mk] usb: tcsr_phy_clk_scheme_sel=0x");
+		uart_put_hex64(tcsr);
+		uart_puts_all("\r\n");
+
+		if ((tcsr & 1U) != 0U) {
+			pll_test |= QUSB2_CLK_REF_SEL;
+		} else {
+			pll_test &= ~QUSB2_CLK_REF_SEL;
+		}
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_TEST, pll_test);
+		(void)r32(QUSB2_PHY_BASE + QUSB2_PLL_TEST);
+
+		/* Readbacks: if TUNE1 does not come back 0xf8 the PHY AHB
+		 * window is not decoding at all, which is a different bug from
+		 * a PLL that is merely unlocked. */
+		uart_puts_all("[mk] usb: phy tune1=0x");
+		uart_put_hex64(r32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE1));
+		uart_puts_all(" powerdown=0x");
+		uart_put_hex64(r32(QUSB2_PHY_BASE + QUSB2_PORT_POWERDOWN));
+		uart_puts_all(" plltest=0x");
+		uart_put_hex64(r32(QUSB2_PHY_BASE + QUSB2_PLL_TEST));
+		uart_puts_all("\r\n");
+
+		udelay_rough(100U);
+	}
+#else
+	{
+		uint32_t pll_test;
+
+		/* Disable the PHY while it is configured. */
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_POWERDOWN,
+		    r32(QUSB2_PHY_BASE + QUSB2_PORT_POWERDOWN) |
+		    (QUSB2_CLAMP_N_EN | QUSB2_FREEZIO_N | QUSB2_POWER_DOWN));
+
+		/* has_pll_test: keep the reset value so the clock-scheme bit
+		 * can be applied to it later rather than to a half-written
+		 * register. */
+		pll_test = r32(QUSB2_PHY_BASE + QUSB2_PLL_TEST);
+
+		/* sm6115_init_tbl, verbatim. */
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE1, 0xF8U);
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE2, 0x53U);
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE3, 0x81U);
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_TUNE4, 0x17U);
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_TUNE, 0x30U);
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_USER_CTL1, 0x79U);
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_USER_CTL2, 0x21U);
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_TEST2, 0x14U);
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_AUTOPGM_CTL1, 0x9FU);
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_PWR_CTRL, 0x00U);
+
+		/* Enable the PHY: clear POWER_DOWN only, leaving the other
+		 * bits. */
+		w32(QUSB2_PHY_BASE + QUSB2_PORT_POWERDOWN,
+		    r32(QUSB2_PHY_BASE + QUSB2_PORT_POWERDOWN) &
+		    ~QUSB2_POWER_DOWN);
+		udelay_rough(150U);
+
+		/* se_clk_scheme_default is true for sm6115, so single-ended
+		 * ref clock. */
+		pll_test |= QUSB2_CLK_REF_SEL;
+		w32(QUSB2_PHY_BASE + QUSB2_PLL_TEST, pll_test);
+	}
+#endif
 
 	/* Clear any latched interrupts before the link comes up. */
 	w32(QUSB2_PHY_BASE + QUSB2_INTR_CTRL, 0x00U);
@@ -562,8 +666,12 @@ int qcom_usb_phy_init(void)
 #define PIPE_UTMI_CLK_DIS      (1U << 8)
 
 #define QSCRATCH_HS_PHY_CTRL   0x10
+#define VBUSVLDEXT0            (1U << 13)
 #define UTMI_OTG_VBUS_VALID    (1U << 20)
 #define SW_SESSVLD_SEL         (1U << 28)
+
+#define QSCRATCH_HS_PHY_CTRL_COMMON 0xEC
+#define VBUSVLDEXTSEL0         (1U << 12)
 
 #define QSCRATCH_SS_PHY_CTRL   0x30
 #define LANE0_PWR_PRESENT      (1U << 24)
@@ -591,9 +699,19 @@ void qcom_usb_qscratch_init(void)
 	qscratch_clrbits(QSCRATCH_GENERAL_CFG, PIPE_UTMI_CLK_DIS);
 
 	/* vbus_override_enable: tell the core a host is attached. */
+#if defined(MK_SOC_MSM8953)
+	/* lk2nd's usb_wrapper_vbus_override() for msm8953 also selects the
+	 * external VBUS comparator and drives VBUSVLDEXT0. This port is
+	 * high-speed only, so SS_PHY_CTRL.LANE0_PWR_PRESENT is left alone. */
+	qscratch_setbits(QSCRATCH_HS_PHY_CTRL_COMMON, VBUSVLDEXTSEL0);
+	qscratch_setbits(QSCRATCH_HS_PHY_CTRL, VBUSVLDEXT0);
+	qscratch_setbits(QSCRATCH_HS_PHY_CTRL,
+	                 UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
+#else
 	qscratch_setbits(QSCRATCH_SS_PHY_CTRL, LANE0_PWR_PRESENT);
 	qscratch_setbits(QSCRATCH_HS_PHY_CTRL,
 	                 UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
+#endif
 
 	/* Mask + clear wrapper power-event IRQs so a stale GIC config cannot
 	 * fire into our EL2 vectors (handoff §6.5). DAIF is masked too. */
@@ -884,10 +1002,14 @@ static const uint8_t DEV_DESC[18] = {
 static const char STR_MFR[]     = "MinKernel";
 static const char STR_PRODUCT[] = "MinKernel";
 
-/* One fixed serial for now. Both ginkgo units will report the same value --
- * fine for a single phone on the bench, wrong the moment two are attached.
- * The real fix is reading the SoC serial out of SMEM. */
+/* One fixed serial for now. Two units of the same model will report the same
+ * value -- fine for a single phone on the bench, wrong the moment two are
+ * attached. The real fix is reading the SoC serial out of SMEM. */
+#if defined(MK_SOC_MSM8953)
+static const char STR_SERIAL[]  = "MinKernel-msm8953";
+#else
 static const char STR_SERIAL[]  = "MinKernel-ginkgo";
+#endif
 
 /* Index 0 is the language ID list; 0x0409 is en-US. */
 static const uint8_t STR_LANGID[4] = { 4, 3, 0x09, 0x04 };
@@ -1378,26 +1500,100 @@ static int cmd_is(const uint8_t *buf, uint32_t len, const char *pfx)
 	return 1;
 }
 
-static void fb_reply(const char *tag, const char *msg)
+/* A fastboot response is exactly "TAG" + payload, with NO length prefix.
+ * android-tools fastboot reads a packet into a 256-byte buffer and takes
+ * everything after the 4-byte tag as the value (HandleResponse():
+ * input.substr(strlen("OKAY"))). An earlier version prepended a big-endian
+ * u32 length here; the host then saw a value starting with NUL bytes and
+ * printed getvar results as empty, while a custom parser that expected the
+ * length made the wire format look correct. Keep every packet <= 256 bytes. */
+#define FB_RESPONSE_MAX 256U
+static uint32_t fb_strlen(const char *s)
+{
+	uint32_t n = 0U;
+
+	while (s != 0 && s[n] != '\0') {
+		n++;
+	}
+	return n;
+}
+
+/* Send one packet and wait for the controller to consume the TRB. The host
+ * reads a response before sending the next command, so this normally returns
+ * almost immediately. Without the wait, a multi-packet dump would overwrite
+ * g_ep3_trb while the previous packet is still on the wire. */
+static int fb_send_packet(const char *tag, const uint8_t *payload, uint32_t len)
 {
 	uint8_t out[BULK_MPS];
 	uint32_t n = 0U;
 	uint32_t i;
 
-	for (i = 0U; i < 4U && tag[i] != '\0'; i++) {
+	/* The host's response buffer is 256 bytes including the 4-byte tag. */
+	if (len > (FB_RESPONSE_MAX - 4U)) {
+		len = FB_RESPONSE_MAX - 4U;
+	}
+
+	for (i = 0U; i < 4U; i++) {
 		out[n++] = (uint8_t)tag[i];
 	}
-	if (msg != 0) {
-		for (i = 0U; msg[i] != '\0' && n < BULK_MPS; i++) {
-			out[n++] = (uint8_t)msg[i];
-		}
+	for (i = 0U; i < len; i++) {
+		out[n++] = payload[i];
 	}
+
 	qcom_usb_bulk_send(out, n);
+
+	for (i = 0U; i < 2000000U; i++) {
+		if ((g_ep3_trb.ctrl & TRB_CTRL_HWO) == 0U) {
+			break;
+		}
+		pet_wdt();
+	}
+	g_xfer_active[3] = 0U;
+	g_rsc_idx[3] = 0U;
+	uart_puts_all("[mk] usb: reply ");
+	uart_puts_all(tag);
+	uart_puts_all((i < 2000000U) ? " consumed\r\n" : " TRB TIMEOUT\r\n");
+	return (i < 2000000U) ? 1 : 0;
+}
+
+static void fb_reply(const char *tag, const char *msg)
+{
+	(void)fb_send_packet(tag, (const uint8_t *)msg, fb_strlen(msg));
+}
+
+/* Dump the in-RAM console ring as INFO packets. This is the reason USB is
+ * worth having on a device with no test points: every line that reached the
+ * screen is available to the host instead of being photographed. */
+static void fb_log_dump(void)
+{
+	uint32_t total = mk_log_total();
+	uint32_t off = 0U;
+	/* 240 + 4-byte tag fits the host's 256-byte packet buffer with room
+	 * to spare; larger chunks would be truncated by fastboot's Read(). */
+	char chunk[240];
+	int ok = 1;
+
+	if (total > MK_LOG_RING_SIZE) {
+		off = total - MK_LOG_RING_SIZE;
+	}
+
+	while (ok && off < total) {
+		uint32_t n = mk_log_read(off, chunk, (uint32_t)sizeof(chunk));
+
+		if (n == 0U) {
+			break;
+		}
+		ok = fb_send_packet("INFO", (const uint8_t *)chunk, n);
+		off += n;
+	}
+
+	fb_reply("OKAY", "");
 }
 
 /* Bumped on every command received. The menu watches this so its timeout does
  * not fire out from under an active fastboot session. */
 static uint32_t g_cmd_count;
+static volatile uint8_t g_boot_request;
 
 uint32_t qcom_usb_cmd_count(void);
 
@@ -1406,11 +1602,218 @@ uint32_t qcom_usb_cmd_count(void)
 	return g_cmd_count;
 }
 
+int qcom_usb_bulk_ready(void)
+{
+	return (g_bulk_ready != 0U) ? 1 : 0;
+}
+
+int qcom_usb_boot_requested(void)
+{
+	return (g_boot_request != 0U) ? 1 : 0;
+}
+
+/* Bounded text builders for the PON/IMEM diagnostic replies. fastboot's host
+ * buffer is 256 bytes including the tag, so keep every line below that. */
+static uint32_t dbg_str(char *dst, uint32_t off, const char *s)
+{
+	while (*s != '\0' && off < (FB_RESPONSE_MAX - 4U)) {
+		dst[off++] = *s++;
+	}
+	return off;
+}
+
+static uint32_t dbg_hex8(char *dst, uint32_t off, uint8_t v)
+{
+	static const char hx[] = "0123456789abcdef";
+
+	dst[off++] = hx[(v >> 4) & 0xFU];
+	dst[off++] = hx[v & 0xFU];
+	return off;
+}
+
+static uint32_t dbg_hex16(char *dst, uint32_t off, uint16_t v)
+{
+	off = dbg_hex8(dst, off, (uint8_t)(v >> 8));
+	return dbg_hex8(dst, off, (uint8_t)v);
+}
+
+static uint32_t dbg_hex32(char *dst, uint32_t off, uint32_t v)
+{
+	off = dbg_hex16(dst, off, (uint16_t)(v >> 16));
+	return dbg_hex16(dst, off, (uint16_t)v);
+}
+
+/* Ramoops survives a reset in DRAM; scan its region for the kernel's own
+ * text. It is the only way to see why a chainloaded kernel reset without
+ * bringing USB back up. */
+static int mem_prefix_eq(const volatile uint8_t *p, const char *s)
+{
+	uint32_t i = 0U;
+
+	while (s[i] != '\0') {
+		if (p[i] != (uint8_t)s[i]) {
+			return 0;
+		}
+		i++;
+	}
+	return 1;
+}
+
+static void dump_ramoops_text(const volatile uint8_t *p, uint64_t addr,
+                              uint32_t len)
+{
+	char line[68];
+	uint32_t o = 0U;
+	uint32_t i;
+
+	uart_puts_all("[mk] ramoops: text at 0x");
+	uart_puthex64_all(addr);
+	uart_puts_all("\r\n");
+
+	for (i = 0U; i < len; i++) {
+		uint8_t c = p[i];
+
+		if (c == '\n' || o >= sizeof(line) - 1U) {
+			line[o] = '\0';
+			uart_puts_all(line);
+			uart_puts_all("\r\n");
+			o = 0U;
+		}
+		if (c == '\n') {
+			continue;
+		}
+		line[o++] = (c >= 32U && c < 127U) ? (char)c : '.';
+	}
+	if (o != 0U) {
+		line[o] = '\0';
+		uart_puts_all(line);
+		uart_puts_all("\r\n");
+	}
+}
+
+static void scan_ramoops(void)
+{
+	static const char *const needles[] = {
+		"Linux version",
+		"Kernel panic",
+		"Unable to handle",
+	};
+	uint64_t base = 0x9ff00000ULL;
+	/* The console zone is 512 KB; a full uncached scan starves the USB
+	 * event loop long enough for the host to reset the port. The log is
+	 * written from the start of the zone on a fresh pstore, so 64 KB is
+	 * enough to find the first boot messages. */
+	uint32_t span = 0x10000U;
+	uint32_t n;
+
+	for (n = 0U; n < sizeof(needles) / sizeof(needles[0]); n++) {
+		uint32_t i;
+		uint32_t nlen = 0U;
+
+		while (needles[n][nlen] != '\0') {
+			nlen++;
+		}
+		for (i = 0U; i + nlen < span; i++) {
+			const volatile uint8_t *p =
+				(const volatile uint8_t *)(uintptr_t)
+				(base + i);
+
+			if (mem_prefix_eq(p, needles[n])) {
+				dump_ramoops_text(p, base + i, 1200U);
+				break;
+			}
+		}
+	}
+}
+
+/* Parse a hex number from a length-delimited byte string. Advances *off past
+ * the token and returns 1 on success. */
+static int parse_hex_token(const uint8_t *buf, uint32_t len, uint32_t *off,
+                           uint32_t *out)
+{
+	uint32_t v = 0U;
+	uint32_t n = 0U;
+
+	while (*off < len && buf[*off] == ' ') {
+		(*off)++;
+	}
+	while (*off < len) {
+		uint8_t c = buf[*off];
+		uint32_t d;
+
+		if (c >= '0' && c <= '9') {
+			d = (uint32_t)(c - '0');
+		} else if (c >= 'a' && c <= 'f') {
+			d = (uint32_t)(c - 'a') + 10U;
+		} else if (c >= 'A' && c <= 'F') {
+			d = (uint32_t)(c - 'A') + 10U;
+		} else {
+			break;
+		}
+		v = (v << 4) | d;
+		(*off)++;
+		n++;
+	}
+	if (n == 0U) {
+		return 0;
+	}
+	while (*off < len && buf[*off] == ' ') {
+		(*off)++;
+	}
+	*out = v;
+	return 1;
+}
+
+static void hexdump_mem(uint32_t addr, uint32_t len)
+{
+	static const char hx[] = "0123456789abcdef";
+	const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)addr;
+	uint32_t off;
+
+	for (off = 0U; off < len; off += 16U) {
+		char line[96];
+		uint32_t o = 0U;
+		uint32_t i;
+
+		line[o++] = hx[(addr >> 28) & 0xFU];
+		line[o++] = hx[(addr >> 24) & 0xFU];
+		line[o++] = hx[(addr >> 20) & 0xFU];
+		line[o++] = hx[(addr >> 16) & 0xFU];
+		line[o++] = hx[(addr >> 12) & 0xFU];
+		line[o++] = hx[(addr >> 8) & 0xFU];
+		line[o++] = hx[(addr >> 4) & 0xFU];
+		line[o++] = hx[addr & 0xFU];
+		line[o++] = ':';
+		for (i = 0U; i < 16U; i++) {
+			uint8_t c = p[off + i];
+
+			line[o++] = ' ';
+			line[o++] = hx[(c >> 4) & 0xFU];
+			line[o++] = hx[c & 0xFU];
+			if (i == 7U) {
+				line[o++] = ' ';
+			}
+		}
+		line[o++] = '\0';
+		uart_puts_all(line);
+		uart_puts_all("\r\n");
+		addr += 16U;
+	}
+}
+
+
 void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 {
 	uint32_t i;
 
 	g_cmd_count++;
+
+	/* Diagnostic: the fastboot loop keeps the framebuffer quiet during
+	 * enumeration (draws there previously broke control transfers). Once
+	 * a bulk command has actually arrived, enumeration is over, so turn
+	 * the screen back on; from here every event and reply result is
+	 * visible instead of lost with the CPU. */
+	qcom_fb_set_quiet(0);
 
 	{
 		/* uart_puts_all() is the only sink available, so NUL-terminate
@@ -1439,6 +1842,215 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 		 * The device-side UART log is the real evidence; this just
 		 * makes the host side unambiguous too. */
 		fb_reply("OKAY", "MinKernel");
+	} else if (cmd_is(buf, len, "getvar:serialno")) {
+		fb_reply("OKAY", "MinKernel-msm8953");
+	} else if (cmd_is(buf, len, "oem set-fastboot-g2")) {
+		/* Experiment: encode the same reason with the GEN2 shift/width
+		 * (PM6125 style) in case ABL expects a different layout than
+		 * the PM8953 driver advertises. Must be tested before the
+		 * shorter prefix below, which would otherwise match it. */
+		int ok = mk_set_fastboot_reason_shift(1U, 0xFEU);
+
+		fb_reply("OKAY", (ok != 0) ? "1" : "0");
+	} else if (cmd_is(buf, len, "oem set-fastboot")) {
+		/* Write-only half of reboot-bootloader: reports whether the PMIC
+		 * reason read back correctly, then stays alive for "oem log". */
+		int ok = mk_set_fastboot_reason();
+
+		fb_reply("OKAY", (ok != 0) ? "1" : "0");
+	} else if (cmd_is(buf, len, "oem pon")) {
+		/* Everything the daisy PON stores about the previous boot, so
+		 * one command answers whether ABL read-and-scrubbed the
+		 * reason, never read it, or the PMIC lost it in the reset. */
+		uint8_t sub = 0U, rev = 0U, r1 = 0U, w1 = 0U, w2 = 0U;
+		uint8_t p1 = 0U, p2 = 0U, sp = 0U, ctl = 0U, ctl2 = 0U;
+		char line[FB_RESPONSE_MAX];
+		uint32_t o = 0U;
+
+		(void)mk_pon_read(QCOM_PON_PERPH_SUBTYPE, &sub);
+		(void)mk_pon_read(QCOM_PON_REVISION2, &rev);
+		(void)mk_pon_read(QCOM_PON_REASON1, &r1);
+		(void)mk_pon_read(QCOM_PON_WARMBOOT_STATUS1, &w1);
+		(void)mk_pon_read(QCOM_PON_WARMBOOT_STATUS2, &w2);
+		(void)mk_pon_read(QCOM_PON_POFF_REASON1, &p1);
+		(void)mk_pon_read(QCOM_PON_POFF_REASON2, &p2);
+		(void)mk_pon_read(QCOM_PON_SOFT_RB_SPARE, &sp);
+		(void)mk_pon_read(QCOM_PON_PS_HOLD_RESET_CTL, &ctl);
+		(void)mk_pon_read(QCOM_PON_PS_HOLD_RESET_CTL2, &ctl2);
+
+		o = dbg_str(line, o, "sub=0x");
+		o = dbg_hex8(line, o, sub);
+		o = dbg_str(line, o, " rev2=0x");
+		o = dbg_hex8(line, o, rev);
+		o = dbg_str(line, o, " reason=0x");
+		o = dbg_hex8(line, o, r1);
+		o = dbg_str(line, o, " warm=0x");
+		o = dbg_hex8(line, o, w1);
+		o = dbg_hex8(line, o, w2);
+		o = dbg_str(line, o, " poff=0x");
+		o = dbg_hex8(line, o, p1);
+		o = dbg_hex8(line, o, p2);
+		o = dbg_str(line, o, " spare=0x");
+		o = dbg_hex8(line, o, sp);
+		o = dbg_str(line, o, " ctl=0x");
+		o = dbg_hex8(line, o, ctl);
+		o = dbg_str(line, o, " ctl2=0x");
+		o = dbg_hex8(line, o, ctl2);
+		o = dbg_str(line, o, " imem=0x");
+		o = dbg_hex32(line, o, mk_imem_reason());
+		line[o] = '\0';
+
+		(void)fb_send_packet("INFO", (const uint8_t *)line, o);
+		fb_reply("OKAY", "");
+	} else if (cmd_is(buf, len, "oem imem")) {
+		char line[16];
+		uint32_t o = dbg_hex32(line, 0U, mk_imem_reason());
+
+		line[o] = '\0';
+		fb_reply("OKAY", line);
+	} else if (cmd_is(buf, len, "oem emmc-reinit-full")) {
+		/* Re-identify the card after resetting the whole host. More
+		 * invasive than the soft variant but recovers a controller left
+		 * in an unknown mode by the bootloader. */
+		int ok = mk_stage0_storage_reinit(1);
+
+		mk_stage0_storage_dump("after-full");
+		fb_reply("OKAY", (ok != 0) ? "1" : "0");
+	} else if (cmd_is(buf, len, "oem emmc-reinit")) {
+		/* Re-run CMD0/1/2/3/7/16 without resetting the host, then dump
+		 * the result. This is the variant that should be harmless to a
+		 * controller ABL left correctly configured. */
+		int ok = mk_stage0_storage_reinit(0);
+
+		mk_stage0_storage_dump("after-soft");
+		fb_reply("OKAY", (ok != 0) ? "1" : "0");
+	} else if (cmd_is(buf, len, "oem emmc")) {
+		/* Read-only controller + card state. CMD17 stalling on a clocked
+		 * card usually means ABL left the card deselected; CMD13 says
+		 * which RCA answers and what state the card is in. */
+		mk_stage0_storage_dump("now");
+		mk_stage0_storage_probe_card();
+		fb_reply("OKAY", "see oem log");
+	} else if (cmd_is(buf, len, "oem ls")) {
+		/* Inventory peacock_boot without booting: "oem ls" lists the
+		 * root, "oem ls /mk-test" a subdirectory. Output goes to the
+		 * log ring. */
+		uint64_t lba = 0ULL;
+		mk_ext2_t fs;
+		char path[256];
+		uint32_t off = 6U;
+		uint32_t n = 0U;
+
+		while (off < len && buf[off] == ' ') {
+			off++;
+		}
+		if (off >= len) {
+			path[n++] = '/';
+		} else {
+			while (off < len && n < 255U) {
+				path[n++] = (char) buf[off++];
+			}
+		}
+		path[n] = '\0';
+
+		if (!mk_find_boot_partition(&lba)) {
+			fb_reply("FAIL", "peacock_boot not found");
+		} else if (!mk_ext2_open(lba, &fs)) {
+			fb_reply("FAIL", "no ext2/ext4 filesystem");
+		} else {
+			mk_ext2_list_dir(&fs, path);
+			fb_reply("OKAY", "see oem log");
+		}
+	} else if (cmd_is(buf, len, "oem bootinfo")) {
+		/* Read-only: does peacock_boot exist, and what does the staged
+		 * extlinux.conf point at? Output goes to the log ring; read it
+		 * back with "oem log". Never attempts a boot, so a missing
+		 * install cannot park the device with USB dead. */
+		uint64_t lba = 0ULL;
+
+		if (!mk_find_boot_partition(&lba)) {
+			fb_reply("FAIL", "peacock_boot not found");
+		} else {
+			mk_bootinfo_dump(lba);
+			fb_reply("OKAY", "see oem log");
+		}
+	} else if (cmd_is(buf, len, "oem poke ")) {
+		uint32_t off = 9U;
+		uint32_t addr = 0U;
+		uint32_t val = 0U;
+
+		if (!parse_hex_token(buf, len, &off, &addr) ||
+		    !parse_hex_token(buf, len, &off, &val)) {
+			fb_reply("FAIL", "oem poke <hexaddr> <hexval>");
+		} else {
+			*(volatile uint32_t *)(uintptr_t)addr = val;
+			fb_reply("OKAY", "written");
+		}
+	} else if (cmd_is(buf, len, "oem peek ")) {
+		uint32_t off = 9U;
+		uint32_t addr = 0U;
+		uint32_t n = 64U;
+
+		if (!parse_hex_token(buf, len, &off, &addr)) {
+			fb_reply("FAIL", "oem peek <hexaddr> [len]");
+		} else {
+			(void)parse_hex_token(buf, len, &off, &n);
+			if (n > 256U) {
+				n = 256U;
+			}
+			hexdump_mem(addr, n);
+			fb_reply("OKAY", "see oem log");
+		}
+	} else if (cmd_is(buf, len, "oem ramoops")) {
+		/* Read the chainloaded kernel's last words out of the pstore
+		 * region. Safe: this is a read-only scan of reserved DRAM. */
+		scan_ramoops();
+		fb_reply("OKAY", "see oem log");
+	} else if (cmd_is(buf, len, "oem bootdry")) {
+		/* Load everything and stop at the jump point. USB stays alive,
+		 * so the whole loader log can be read back with "oem log". */
+		uint64_t lba = 0ULL;
+
+		fb_reply("OKAY", "loading; read oem log");
+		if (!mk_find_boot_partition(&lba)) {
+			uart_puts_all("[mk] bootdry: peacock_boot not found\r\n");
+		} else if (mk_boot_linux_dryrun(mk_stage0_fdt_ptr(), lba)) {
+			uart_puts_all("[mk] bootdry: OK\r\n");
+		} else {
+			uart_puts_all("[mk] bootdry: FAILED\r\n");
+		}
+	} else if (len == 8U && cmd_is(buf, len, "oem boot")) {
+		/* Test hook: leave fastboot and boot the staged extlinux entry
+		 * immediately, without a key press at the menu. */
+		fb_reply("OKAY", "");
+		g_boot_request = 1U;
+	} else if (cmd_is(buf, len, "oem reboot-bootloader")) {
+		/* Set the PMIC restart reason and reset. ABL comes back in its
+		 * own fastboot, which is the only place a new boot image can be
+		 * flashed; doing it from the device saves a button combination
+		 * on every test cycle. Reply first so the host sees OKAY. */
+		fb_reply("OKAY", "");
+		mk_reboot_to_fastboot();
+	} else if (cmd_is(buf, len, "oem reboot-warm")) {
+		/* Stock Android path when the PMIC cannot store a hard-reset
+		 * reason: warm reset, PON spare untouched. */
+		fb_reply("OKAY", "");
+		mk_reset_pshold_cfg(QCOM_PON_PSHOLD_WARM_RESET);
+	} else if (cmd_is(buf, len, "oem reboot-hard")) {
+		/* Stock Android path when qcom,store-hard-reset-reason is set:
+		 * program HARD reset, then drop PS_HOLD. */
+		fb_reply("OKAY", "");
+		mk_reset_pshold_cfg(QCOM_PON_PSHOLD_HARD_RESET);
+	} else if (cmd_is(buf, len, "oem reboot-pshold")) {
+		/* Raw PS_HOLD drop, whatever reset type the PMIC already has.
+		 * This is the path that was proven to reset the SoC. */
+		fb_reply("OKAY", "");
+		mk_reset_pshold();
+	} else if (cmd_is(buf, len, "oem reboot-psci")) {
+		fb_reply("OKAY", "");
+		mk_reset_psci();
+	} else if (cmd_is(buf, len, "oem log")) {
+		fb_log_dump();
 	} else if (cmd_is(buf, len, "getvar:")) {
 		/* Unknown variable: an empty OKAY is the protocol's "no value",
 		 * which fastboot renders as a blank rather than an error. */

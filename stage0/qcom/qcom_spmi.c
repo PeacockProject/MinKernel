@@ -1,12 +1,14 @@
-/* qcom_spmi.c — PMIC arbiter (SPMI) reads on SM6125.
+/* qcom_spmi.c — PMIC arbiter (SPMI) reads on Qualcomm MSM SoCs.
  *
- *     spmi@1c40000 { compatible = "qcom,spmi-pmic-arb";
- *         reg = <0x01c40000 0x1100>,    // "core"
- *               <0x01e00000 0x2000000>, // "chnls"
- *               <0x03e00000 0x100000>,  // "obsrvr"
- *               <0x03f00000 0xa0000>,   // "intr"
- *               <0x01c0a000 0x26000>;   // "cnfg"
- *     };
+ * The arbiter's register windows and the geometry of its APID/channel map are
+ * per-SoC; the addresses live in qcom_soc.h.
+ *
+ *     SM6125: spmi@1c40000 — arbiter v5. Mapping in "cnfg" at core+0x900,
+ *             observer channels 0x80 apart, RW channels 0x10000 apart.
+ *
+ *     MSM8953: spmi@200f000 — arbiter v2/v3. Mapping in "cnfg" at core+0x800,
+ *             both observer and RW channels 0x8000 apart with a 0x1000-per-EE
+ *             term (pmic_arb_offset_v2 in drivers/spmi/spmi-pmic-arb.c).
  *
  * You cannot address a PMIC register directly. Each PMIC peripheral has a
  * PPID (sid<<8 | addr>>8), and the arbiter owns a table mapping PPID to an
@@ -27,12 +29,13 @@
  */
 
 #include "qcom_spmi.h"
+#include "qcom_soc.h"
 #include "qcom_uart.h"
 
-#define ARB_CORE        0x01C40000UL
-#define ARB_CHNLS       0x01E00000UL
-#define ARB_OBSRVR      0x03E00000UL
-#define ARB_CNFG        0x01C0A000UL
+#define ARB_CORE        QCOM_SPMI_CORE
+#define ARB_CHNLS       QCOM_SPMI_CHNLS
+#define ARB_OBSRVR      QCOM_SPMI_OBSRVR
+#define ARB_CNFG        QCOM_SPMI_CNFG
 
 /* core */
 #define PMIC_ARB_VERSION            0x0000
@@ -40,40 +43,31 @@
 #define PMIC_ARB_VERSION_V3_MIN     0x30000000U
 #define PMIC_ARB_VERSION_V5_MIN     0x50000000U
 
-/* Channel map: one 32-bit PPID entry per APID, in the CORE region.
- * v5 puts it at 0x900; 0x800 is the v2 location. Using the v2 offset shifts the
- * whole table by 0x100 — i.e. by 64 entries — so lookups "succeed" against the
- * wrong apid and every read lands on an unrelated peripheral. That is exactly
- * what happened here: PON appeared at apid 0x41 when it is really apid 0x01. */
-#define ARB_REG_CHNL(apid)          (0x0900 + 0x4 * (apid))
-/* The APID table lives in "core", which the DTS sizes at 0x1100. With entries
- * at 0x900 + 4*apid that leaves room for 128 of them, and the kernel bounds its
- * scan the same way (offset >= core_size -> break). Scanning 512 walked off the
- * end of the region into whatever follows. */
-#define MAX_APID                    128U
+/* Channel map: one 32-bit PPID entry per APID, in the CORE region. The offset
+ * differs by arbiter generation: 0x900 on v5, 0x800 on v2/v3. Using the wrong
+ * one shifts the whole table by 64 entries, so lookups "succeed" against the
+ * wrong APID and every read lands on an unrelated peripheral. */
+#define ARB_REG_CHNL(apid)          (QCOM_SPMI_MAP_OFFSET + 0x4UL * (apid))
+/* The APID table has to stay inside the "core" window: the kernel stops its
+ * scan at core_size. SM6125 leaves 128 entries above 0x900; MSM8953 leaves 256
+ * above 0x800. (The latter is also bounded by the 0x800000 chnls/obsrvr
+ * windows, which hold exactly 256 channels at the v2/v3 0x8000 stride.) */
+#define MAX_APID                    QCOM_SPMI_MAX_APID
 
-/* Observer channel offset for v5 is 0x10000*EE + 0x80*apid. ginkgo's DTS sets
- * qcom,ee = <0>, so the EE term is zero here — but it is kept explicit because
- * a non-zero EE on another board would silently read another execution
- * environment's channel. */
+/* Observer channel: base + EE*ee_stride + apid*obs_stride. qcom,ee is 0 on
+ * both boards, but the EE term stays explicit: a non-zero EE on another board
+ * would silently read another execution environment's channel. */
 #define ARB_EE                      0U
-#define OBS_CHNL_STRIDE             0x80U
+#define OBS_CHNL_STRIDE             QCOM_SPMI_OBS_STRIDE
 #define OBS_CMD                     0x00
 #define OBS_STATUS                  0x08
 #define OBS_RDATA0                  0x18
 
-/* Read/write channels are addressed DIFFERENTLY from observer channels on v5.
- * From pmic_arb_offset_v5() in drivers/spmi/spmi-pmic-arb.c:
- *
- *     PMIC_ARB_CHANNEL_OBS: offset = 0x10000 * ee + 0x80 * apid
- *     PMIC_ARB_CHANNEL_RW:  offset = 0x10000 * apid
- *
- * The RW stride is 0x10000, not the observer's 0x80, and it carries no EE term.
- * Reusing the observer arithmetic for writes would land on an unrelated
- * peripheral and write to it — which is a far worse failure than a bad read.
- * The dts confirms the geometry: "chnls" is 0x2000000 long, exactly 512 apids
- * at 0x10000 each. */
-#define RW_CHNL_STRIDE              0x10000UL
+/* Read/write channels. v5 addresses them as 0x10000 * apid with no EE term;
+ * v2/v3 use the same 0x8000 * apid + 0x1000 * ee formula as the observer
+ * window. Reusing the observer arithmetic on v5 would land on an unrelated
+ * peripheral and write to it, which is a far worse failure than a bad read. */
+#define RW_CHNL_STRIDE              QCOM_SPMI_RW_STRIDE
 #define RW_CMD                      0x00
 #define RW_STATUS                   0x08
 #define RW_WDATA0                   0x10
@@ -286,7 +280,7 @@ int qcom_spmi_read8(uint8_t sid, uint16_t addr, uint8_t *out)
 		return 0;
 	}
 
-	chnl = ARB_OBSRVR + (0x10000UL * ARB_EE) +
+	chnl = ARB_OBSRVR + (QCOM_SPMI_EE_STRIDE * ARB_EE) +
 	       ((unsigned long)apid * g_obs_stride);
 
 	/* opcode | sid | address | byte count-1 */
@@ -394,7 +388,12 @@ int qcom_spmi_write8(uint8_t sid, uint16_t addr, uint8_t val)
 		return 0;
 	}
 
+#if QCOM_SPMI_LEGACY_ARB
+	chnl = ARB_CHNLS + (QCOM_SPMI_EE_STRIDE * ARB_EE) +
+	       ((unsigned long)apid * RW_CHNL_STRIDE);
+#else
 	chnl = ARB_CHNLS + ((unsigned long)apid * RW_CHNL_STRIDE);
+#endif
 
 	/* Data first, then the command starts the transaction. */
 	w32(chnl + RW_WDATA0, (uint32_t)val);

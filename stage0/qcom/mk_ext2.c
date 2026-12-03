@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include "mk_ext2.h"
+#include "mk_common.h"
 #include "qcom_storage.h"
 
 /* ------------------------------------------------------------------ */
@@ -83,6 +84,7 @@ static int e2_read_block_into(const mk_ext2_t *ctx, uint32_t block_no,
 /*
  * Inode field offsets within the inode record.
  */
+#define INO_MODE    0U   /* u16: file mode/type */
 #define INO_SIZE    4U   /* u32: file size (low 32 bits) */
 #define INO_FLAGS  32U   /* u32: inode flags, EXT4_EXTENTS_FL = 0x80000 */
 #define INO_BLOCK  40U   /* u32[15]: block pointers or extent tree root */
@@ -414,6 +416,145 @@ static uint32_t e2_dir_lookup(const mk_ext2_t *ctx, uint32_t dir_ino,
 	return lc.found_ino;
 }
 
+/* Walk an absolute path component by component. Returns the inode number, or
+ * 0 when any component is missing. */
+static uint32_t e2_resolve_path(const mk_ext2_t *ctx, const char *path)
+{
+	uint32_t cur_ino = MK_EXT2_ROOT_INO;
+	const char *p = path;
+
+	while (*p == '/') {
+		p++;
+	}
+
+	while (*p != '\0') {
+		char component[256];
+		uint32_t clen = 0U;
+		uint32_t next_ino;
+
+		while (p[clen] != '/' && p[clen] != '\0' && clen < 255U) {
+			component[clen] = p[clen];
+			clen++;
+		}
+		component[clen] = '\0';
+		p += clen;
+		while (*p == '/') {
+			p++;
+		}
+		if (clen == 0U) {
+			continue;
+		}
+
+		next_ino = e2_dir_lookup(ctx, cur_ino, component);
+		if (next_ino == 0U) {
+			return 0U;
+		}
+		cur_ino = next_ino;
+	}
+
+	return cur_ino;
+}
+
+/* ------------------------------------------------------------------ */
+/* Directory listing (diagnostic)                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+	const mk_ext2_t *ctx;
+} e2_list_t;
+
+static int e2_list_block_cb(void *arg, uint32_t log_block, uint32_t phys_block)
+{
+	e2_list_t *lc = (e2_list_t *) arg;
+	uint8_t block_buf[4096];
+	uint32_t off;
+
+	(void) log_block;
+
+	if (lc->ctx->block_size > sizeof(block_buf)) {
+		return 0;
+	}
+	if (!e2_read_block_into(lc->ctx, phys_block, block_buf,
+				sizeof(block_buf))) {
+		return 0;
+	}
+
+	off = 0U;
+	while (off + 8U <= lc->ctx->block_size) {
+		uint32_t ino      = e2_le32(block_buf + off);
+		uint16_t rec_len  = e2_le16(block_buf + off + 4U);
+		uint8_t  name_len = block_buf[off + 6U];
+
+		if (rec_len < 8U) {
+			break;
+		}
+		if (ino != 0U && name_len > 0U && name_len < 255U) {
+			char name[256];
+			uint32_t i;
+			uint8_t inode_buf[256];
+			uint32_t mode = 0U;
+			uint32_t size = 0U;
+			int dot = (name_len == 1U &&
+			           block_buf[off + 8U] == '.');
+			int dotdot = (name_len == 2U &&
+			              block_buf[off + 8U] == '.' &&
+			              block_buf[off + 9U] == '.');
+
+			for (i = 0U; i < (uint32_t) name_len; i++) {
+				name[i] = (char) block_buf[off + 8U + i];
+			}
+			name[name_len] = '\0';
+
+			if (!dot && !dotdot) {
+				if (lc->ctx->inode_size <= sizeof(inode_buf) &&
+				    e2_read_inode(lc->ctx, ino, inode_buf)) {
+					mode = (uint32_t) e2_le16(inode_buf +
+							 INO_MODE);
+					size = e2_le32(inode_buf + INO_SIZE);
+				}
+				uart_puts_all("[mk] ls: ");
+				uart_puts_all(name);
+				uart_puts_all(" ino=");
+				uart_puthex64_all(ino);
+				uart_puts_all(" mode=");
+				uart_puthex64_all(mode);
+				uart_puts_all(" size=");
+				uart_puthex64_all(size);
+				uart_puts_all("\r\n");
+			}
+		}
+		off += (uint32_t) rec_len;
+	}
+
+	return 1;
+}
+
+void mk_ext2_list_dir(const mk_ext2_t *ctx, const char *path)
+{
+	uint8_t inode_buf[256];
+	e2_list_t lc;
+	uint32_t ino;
+
+	if (ctx->inode_size > sizeof(inode_buf)) {
+		return;
+	}
+
+	ino = e2_resolve_path(ctx, path);
+	if (ino == 0U || !e2_read_inode(ctx, ino, inode_buf)) {
+		uart_puts_all("[mk] ls: not found: ");
+		uart_puts_all(path);
+		uart_puts_all("\r\n");
+		return;
+	}
+
+	uart_puts_all("[mk] ls: ");
+	uart_puts_all(path);
+	uart_puts_all("\r\n");
+
+	lc.ctx = ctx;
+	(void) e2_iter_blocks(ctx, inode_buf, e2_list_block_cb, &lc);
+}
+
 /* ------------------------------------------------------------------ */
 /* File load                                                            */
 /* ------------------------------------------------------------------ */
@@ -539,8 +680,7 @@ int mk_ext2_open(uint64_t part_lba, mk_ext2_t *ctx)
 int mk_ext2_load_file(const mk_ext2_t *ctx, const char *path,
 		      uint8_t *dst, uint32_t dst_max)
 {
-	uint32_t cur_ino = MK_EXT2_ROOT_INO;
-	const char *p = path;
+	uint32_t cur_ino;
 	uint8_t inode_buf[256];
 	e2_load_t lc;
 
@@ -548,31 +688,9 @@ int mk_ext2_load_file(const mk_ext2_t *ctx, const char *path,
 		return -1;
 	}
 
-	/* Walk path components. */
-	while (*p == '/') {
-		p++;
-	}
-
-	while (*p != '\0') {
-		char component[256];
-		uint32_t clen = 0U;
-		uint32_t next_ino;
-
-		while (p[clen] != '/' && p[clen] != '\0' && clen < 255U) {
-			component[clen] = p[clen];
-			clen++;
-		}
-		component[clen] = '\0';
-		p += clen;
-		while (*p == '/') {
-			p++;
-		}
-
-		next_ino = e2_dir_lookup(ctx, cur_ino, component);
-		if (next_ino == 0U) {
-			return -1;
-		}
-		cur_ino = next_ino;
+	cur_ino = e2_resolve_path(ctx, path);
+	if (cur_ino == 0U) {
+		return -1;
 	}
 
 	if (!e2_read_inode(ctx, cur_ino, inode_buf)) {

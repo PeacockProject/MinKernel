@@ -42,6 +42,33 @@ static uint32_t d2p(uint32_t design_units, uint32_t panel_w)
 	return (uint32_t)(((uint64_t)design_units * panel_w) / DESIGN_W);
 }
 
+/* Store one pixel. Both surfaces this project boots on are described by the
+ * simple-framebuffer binding: ginkgo is "a8r8g8b8" (4 bytes, xRGB in a
+ * little-endian word) and daisy is "r8g8b8" (3 bytes, which on little-endian
+ * is B,G,R). A live MDP pipe may also report RGB565 (2 bytes); that is what
+ * lk2nd's continuous-splash console draws with. bpp is BYTES per pixel, not
+ * bits, and 0 means the caller did not know — treat that as the 32bpp default
+ * so an old caller keeps working. */
+static inline void mk_menu_put_px(const mk_menu_surface_t *s,
+                                  volatile uint8_t *line,
+                                  uint32_t x, uint32_t argb)
+{
+	if (s->bpp == 3U) {
+		volatile uint8_t *p = line + ((uint64_t)x * 3U);
+		p[0] = (uint8_t)(argb & 0xFFU);
+		p[1] = (uint8_t)((argb >> 8) & 0xFFU);
+		p[2] = (uint8_t)((argb >> 16) & 0xFFU);
+	} else if (s->bpp == 2U) {
+		uint32_t r = (argb >> 16) & 0xFFU;
+		uint32_t g = (argb >> 8) & 0xFFU;
+		uint32_t b = argb & 0xFFU;
+		((volatile uint16_t *)line)[x] =
+			(uint16_t)(((r & 0xF8U) << 8) | ((g & 0xFCU) << 3) | (b >> 3));
+	} else {
+		((volatile uint32_t *)line)[x] = argb;
+	}
+}
+
 /* 5x7 bitmap font, both cases.
  *
  * This is the union of the two tables that used to exist: mk_ui.c's menu font
@@ -158,10 +185,10 @@ void mk_menu_fill_rect(const mk_menu_surface_t *s, uint32_t x, uint32_t y,
 	}
 
 	for (iy = y; iy < y_end; iy++) {
-		volatile uint32_t *line =
-			(volatile uint32_t *)(s->fb + ((uint64_t)iy * s->stride));
+		volatile uint8_t *line =
+			s->fb + ((uint64_t)iy * s->stride);
 		for (ix = x; ix < x_end; ix++) {
-			line[ix] = argb;
+			mk_menu_put_px(s, line, ix, argb);
 		}
 	}
 }
@@ -193,17 +220,16 @@ void mk_menu_text(const mk_menu_surface_t *s, uint32_t x, uint32_t y,
 				}
 				for (sy = 0U; sy < scale; sy++) {
 					uint32_t py = y + (row * scale) + sy;
-					volatile uint32_t *line;
+					volatile uint8_t *line;
 
 					if (py >= s->height) {
 						continue;
 					}
-					line = (volatile uint32_t *)
-					       (s->fb + ((uint64_t)py * s->stride));
+					line = s->fb + ((uint64_t)py * s->stride);
 					for (sx = 0U; sx < scale; sx++) {
 						uint32_t px = char_x + (col * scale) + sx;
 						if (px < s->width) {
-							line[px] = argb;
+							mk_menu_put_px(s, line, px, argb);
 						}
 					}
 				}
@@ -254,13 +280,13 @@ static void mk_menu_draw_label(const mk_menu_surface_t *s)
 					continue;
 				}
 				for (sy = 0U; sy < scale; sy++) {
-					volatile uint32_t *line =
-						(volatile uint32_t *)(s->fb +
-						 ((uint64_t)(base_y + (row * scale) + sy) * s->stride));
+					volatile uint8_t *line =
+						s->fb +
+						((uint64_t)(base_y + (row * scale) + sy) * s->stride);
 					for (sx = 0U; sx < scale; sx++) {
 						uint32_t px = char_x + (col * scale) + sx;
 						if (px < s->width) {
-							line[px] = 0xffffffffU;
+							mk_menu_put_px(s, line, px, 0xffffffffU);
 						}
 					}
 				}
@@ -311,9 +337,8 @@ void mk_menu_draw_background(const mk_menu_surface_t *s)
 	for (y = 0U; y < dst_h; y++) {
 		uint32_t sy = (uint32_t)(((uint64_t)y *
 		                          MK_STAGE0_PEACOCK_LOGO_HEIGHT) / dst_h);
-		volatile uint32_t *line =
-			(volatile uint32_t *)(s->fb +
-			                      ((uint64_t)(logo_y + y) * s->stride));
+		volatile uint8_t *line =
+			s->fb + ((uint64_t)(logo_y + y) * s->stride);
 		const uint8_t *src =
 			&g_peacock_logo_index[(uint64_t)sy *
 			                      (uint64_t)MK_STAGE0_PEACOCK_LOGO_WIDTH];
@@ -321,7 +346,8 @@ void mk_menu_draw_background(const mk_menu_surface_t *s)
 		for (x = 0U; x < dst_w; x++) {
 			uint32_t sx = (uint32_t)(((uint64_t)x *
 			                          MK_STAGE0_PEACOCK_LOGO_WIDTH) / dst_w);
-			line[logo_x + x] = g_peacock_logo_palette[src[sx]];
+			mk_menu_put_px(s, line, logo_x + x,
+			               g_peacock_logo_palette[src[sx]]);
 		}
 	}
 }

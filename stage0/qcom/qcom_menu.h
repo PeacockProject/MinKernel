@@ -19,7 +19,11 @@ typedef enum {
 	MENU_COUNT
 } menu_action_t;
 
-/* held_timeout_ticks == 0 selects the default immediately (no menu). */
+/* timeout_ticks == 0 selects the default immediately (no menu).
+ * timeout_ticks == QCOM_MENU_NO_AUTOBOOT keeps the menu up until a key is
+ * pressed; used while the payload behind the default entry is still being
+ * brought up, where an idle phone wandering off is worse than waiting. */
+#define QCOM_MENU_NO_AUTOBOOT 0xFFFFFFFFU
 menu_action_t qcom_menu_run(uint32_t timeout_ticks);
 
 #endif /* QCOM_MENU_H */

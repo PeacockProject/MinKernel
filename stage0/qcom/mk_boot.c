@@ -14,9 +14,20 @@
 #include "mk_fdt.h"
 #include "mk_ext2.h"
 #include "qcom_compat.h"
+#include "qcom_soc.h"
 #include "mk_zlib_gzip.h"
 
+/* The UART MK's console drives, and that must be quiesced before the kernel
+ * probes it. MSM8953 uses the BLSP 8250-compatible port at QCOM_UART_BASE
+ * (0x078AF000). The 0x11002000 address is the MediaTek port's UART; on
+ * MSM8953 it is not decoded and the read below takes an abort. ginkgo's
+ * GENI console is at 0x04A90000 and the 8250 offsets below do not apply, so
+ * its historic address is left alone to keep that port unchanged. */
+#if defined(MK_SOC_MSM8953)
+#define MK_UART0_BASE_ADDR          QCOM_UART_BASE
+#else
 #define MK_UART0_BASE_ADDR          0x11002000ULL
+#endif
 #define MK_UART_RBR_THR_DLL_OFF     0x00U
 #define MK_UART_IER_DLH_OFF         0x04U
 #define MK_UART_IIR_FCR_OFF         0x08U
@@ -52,7 +63,10 @@
 #define MK_FDT_COPY_ADDR      0x54000000UL
 #define MK_FDT_MAX_SIZE       (2U * 1024U * 1024U)
 #define MK_GZIP_MAX_SIZE      (20U * 1024U * 1024U)
-#define MK_INITRD_MAX_SIZE    (10U * 1024U * 1024U)
+/* Big enough for a real PRP initramfs: daisy's 0.0.35 ramdisk is 10,984,607
+ * bytes gzipped, already over the old 10 MiB ceiling. 32 MiB still fits
+ * comfortably at 0x50000000 and leaves the FDT staging area alone. */
+#define MK_INITRD_MAX_SIZE    (32U * 1024U * 1024U)
 #define MK_KERNEL_MAX_SIZE    (64U * 1024U * 1024U)
 
 #define MK_SCTLR_EL1_INIT             0x30500800ULL
@@ -796,6 +810,18 @@ static uint8_t __attribute__((aligned(8))) s_prop_buf[2100];
 static char    s_bootargs_copy[2048];
 static char    s_bootargs_effective[2048] __attribute__((unused));
 
+/*
+ * Platform defaults appended after the extlinux command line (and after the
+ * previous stage's bootargs, if there is no extlinux one).
+ *
+ * On MSM8953 there are none. daisy is chainloaded by ABL, whose bootargs are
+ * already complete and Android-shaped; splicing MediaTek diagnostics into
+ * them would at best be ignored and at worst misroute earlycon. PRP's own
+ * command line comes from extlinux and is authoritative.
+ */
+#if defined(MK_SOC_MSM8953)
+static const char s_diag_bootargs[] = "";
+#else
 static const char s_diag_bootargs[] =
 	"console=tty0 "
 	"console=ttyS0,921600n1 "
@@ -816,6 +842,7 @@ static const char s_diag_bootargs[] =
 	
 	"printk.force_uart=1 "
 	"nokaslr";
+#endif
 
 /*
  * Check if a key= prefix already exists in the bootargs string.
@@ -901,9 +928,22 @@ append_lk_passthrough(char *dst, uint32_t pos, uint32_t dst_max)
 
 		/* drop keys that are harmful on Peacock */
 		{
+#if defined(MK_SOC_MSM8953)
+			/* daisy's bootargs come from ABL and are Android-shaped.
+			 * skip_initramfs would make Linux ignore the PRP initramfs
+			 * entirely; root=/dev/mmcblk0p56 and init=/init point at
+			 * Android partitions that are not our boot target. */
+			static const char *const s_drop_keys[] = {
+				"firmware_class.path",
+				"skip_initramfs",
+				"root",
+				"init",
+			};
+#else
 			static const char *const s_drop_keys[] = {
 				"firmware_class.path",
 			};
+#endif
 			int drop = 0;
 			uint32_t dk;
 			for (dk = 0U; dk < sizeof(s_drop_keys) / sizeof(s_drop_keys[0]); dk++) {
@@ -1228,44 +1268,6 @@ static void flush_dcache_range(uint64_t start, uint64_t end_addr)
 	__asm__ volatile("isb"    ::: "memory");
 }
 
-#define MK_HANDOFF_KEEP_MMU_DIAG 1U
-
-static void handoff_dump_reg(const char *name, uint64_t value)
-{
-	uart_puts_all("[mk] handoff: ");
-	uart_puts_all(name);
-	uart_puts_all("=0x");
-	uart_puthex64_all(value);
-	uart_puts_all("\r\n");
-}
-
-static uint64_t handoff_entry_branch_target(uint64_t entry, uint32_t word1)
-{
-	int64_t imm26 = (int64_t) (word1 & 0x03ffffffU);
-
-	if ((imm26 & 0x02000000LL) != 0LL) {
-		imm26 |= ~0x03ffffffLL;
-	}
-
-	return (uint64_t) ((int64_t) entry + 4LL + (imm26 << 2));
-}
-
-static void handoff_dump_entry_bytes(uint64_t entry)
-{
-	const uint8_t *p = (const uint8_t *) (uintptr_t) entry;
-	uint32_t word1 = le32_read(p + 4U);
-	uint64_t branch_target = handoff_entry_branch_target(entry, word1);
-	const uint8_t *bt = (const uint8_t *) (uintptr_t) branch_target;
-
-	trace_first16("[mk] handoff: live entry [0..15]", p);
-	trace_first16("[mk] handoff: live entry [16..31]", p + 16U);
-	handoff_dump_reg("entry_word0", (uint64_t) le32_read(p));
-	handoff_dump_reg("entry_word1", (uint64_t) word1);
-	handoff_dump_reg("entry_branch_target", branch_target);
-	trace_first16("[mk] handoff: live target [0..15]", bt);
-	trace_first16("[mk] handoff: live target [16..31]", bt + 16U);
-}
-
 static void mk_uart_quiesce_for_linux(void)
 {
 	uint64_t timeout;
@@ -1316,26 +1318,14 @@ static void __attribute__((noreturn))
 jump_to_kernel(uint64_t entry, uint64_t fdt_pa)
 {
 	uint64_t current_el;
-	uint64_t sctlr = 0U;
-	uint64_t hcr = 0U;
 
 	__asm__ volatile("mrs %0, CurrentEL" : "=r"(current_el));
-	handoff_dump_reg("entry", entry);
-	handoff_dump_reg("fdt", fdt_pa);
-	handoff_dump_reg("CurrentEL_raw", current_el);
 	current_el = (current_el >> 2U) & 0x3U;
-	handoff_dump_reg("CurrentEL", current_el);
 
 	if (current_el == 2U) {
 		uart_puts_all("[mk] linux handoff: EL2 direct\r\n");
-		__asm__ volatile("mrs %0, sctlr_el2" : "=r"(sctlr));
-		__asm__ volatile("mrs %0, hcr_el2" : "=r"(hcr));
-		handoff_dump_reg("SCTLR_EL2_pre", sctlr);
-		handoff_dump_reg("HCR_EL2_pre", hcr);
 	} else if (current_el == 1U) {
 		uart_puts_all("[mk] linux handoff: EL1 direct\r\n");
-		__asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-		handoff_dump_reg("SCTLR_EL1_pre", sctlr);
 	} else {
 		uart_puts_all("[mk] linux handoff: unsupported EL=0x");
 		uart_puthex64_all(current_el);
@@ -1352,13 +1342,17 @@ jump_to_kernel(uint64_t entry, uint64_t fdt_pa)
 	__asm__ volatile("isb" ::: "memory");
 	uart_puts_all("[mk] handoff: ic iallu done\r\n");
 	uart_puts_all("[mk] handoff: before branch\r\n");
-	handoff_dump_entry_bytes(entry);
+#if !defined(MK_SOC_MSM8953)
 	/*
 	 * SCP reset: hold the co-processor in reset so the kernel's SCP driver
 	 * can reinitialize it cleanly.  MK's delay between LK and kernel causes
 	 * SCP to timeout — the driver then hits NULL IPI handlers and crashes.
 	 * Writing 0 to SCP_SW_RSTN (SCP_CFG + 0x0) holds SCP_A in reset.
 	 * Clear pending host interrupts so the driver starts from a clean slate.
+	 *
+	 * This address is MediaTek's (the block came from the MTK port). It is
+	 * NOT an MSM8953 SCP; daisy has no SCP node and the write takes an
+	 * abort that MK's fault handler turns into a reset. Keep ginkgo as-is.
 	 */
 #define SCP_CFG_BASE        0x105C0000U
 #define SCP_SW_RSTN         (SCP_CFG_BASE + 0x0000U)
@@ -1369,6 +1363,9 @@ jump_to_kernel(uint64_t entry, uint64_t fdt_pa)
 #undef SCP_A_TO_HOST_REG
 #undef SCP_SW_RSTN
 #undef SCP_CFG_BASE
+#else
+	uart_puts_all("[mk] handoff: no scp on this SoC\r\n");
+#endif
 
 	uart_puts_all("[mk] handoff: wdt restore\r\n");
 	mk_stage0_wdt_restore_for_linux();
@@ -1420,9 +1417,12 @@ static extlinux_entry_t s_entry;
 /* Main boot entry                                                     */
 /* ------------------------------------------------------------------ */
 
+static int s_boot_dryrun_ok;
+
 static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 				 const uint8_t *kernel_override,
-				 uint32_t kernel_override_size)
+				 uint32_t kernel_override_size,
+				 int dry_run)
 {
 	uint8_t *gz_stage    = (uint8_t *) (uintptr_t) MK_GZIP_STAGE_ADDR;
 	uint8_t *kernel_base = (uint8_t *) (uintptr_t) MK_KERNEL_BASE;
@@ -1444,11 +1444,13 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 	uint64_t handoff_fdt = fdt_ptr;
 
 	uart_puts_all("[mk] boot: start\r\n");
+	mk_boot_mark(0x100U);
 
 	if (!mk_ext2_open(boot_lba, &s_ext2)) {
 		uart_puts_all("[mk] boot: ext2 open failed\r\n");
 		return;
 	}
+	mk_boot_mark(0x110U);
 
 	conf_size = mk_ext2_load_file(&s_ext2, "extlinux/extlinux.conf",
 				      (uint8_t *) s_conf_buf,
@@ -1458,11 +1460,13 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 		return;
 	}
 	s_conf_buf[conf_size] = '\0';
+	mk_boot_mark(0x120U);
 
 	if (!parse_extlinux(s_conf_buf, mk_strlen(s_conf_buf), &s_entry)) {
 		uart_puts_all("[mk] boot: extlinux parse failed\r\n");
 		return;
 	}
+	mk_boot_mark(0x130U);
 
 	uart_puts_all("[mk] boot: kernel=");
 	if (kernel_override != 0U) {
@@ -1509,6 +1513,8 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 		kernel_src = gz_stage;
 		kernel_src_size = (uint32_t) gz_size;
 	}
+	mk_boot_mark(0x140U);
+	mk_boot_mark_detail(kernel_src_size);
 
 	uart_puts_all("[mk] boot: kernel gz_size=0x");
 	uart_puthex64_all((uint64_t) kernel_src_size);
@@ -1603,6 +1609,8 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 		uart_puts_all("[mk] boot: decompression failed\r\n");
 		return;
 	}
+	mk_boot_mark(0x150U);
+	mk_boot_mark_detail((uint32_t) decomp_size);
 
 	uart_puts_all("[mk] boot: decompressed=0x");
 	uart_puthex64_all((uint64_t) (uint32_t) decomp_size);
@@ -1619,6 +1627,7 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 		uart_puts_all("[mk] boot: not arm64 Image\r\n");
 		return;
 	}
+	mk_boot_mark(0x160U);
 
 	uart_puts_all("[mk] boot: image hdr fields begin\r\n");
 	text_offset = le64_read(kernel_base + ARM64_HDR_TEXT_OFFSET);
@@ -1666,6 +1675,8 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 		uart_puts_all("[mk] boot: initramfs load failed\r\n");
 		return;
 	}
+	mk_boot_mark(0x170U);
+	mk_boot_mark_detail((uint32_t) initrd_size);
 
 	initrd_start = MK_INITRD_ADDR;
 	initrd_end   = MK_INITRD_ADDR + (uint64_t) (uint32_t) initrd_size;
@@ -1688,6 +1699,7 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 		return;
 	}
 	handoff_fdt = MK_FDT_COPY_ADDR;
+	mk_boot_mark(0x180U);
 
 	uart_puts_all("[mk] boot: entry=0x");
 	uart_puthex64_all((uint64_t) (uintptr_t) kernel_entry);
@@ -1724,18 +1736,59 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 			   MK_FDT_COPY_ADDR + (uint64_t) MK_FDT_MAX_SIZE);
 	mk_stage0_log_reset_watchdog_state("pre-handoff");
 	mk_ui_boot_status("We detach");
+	mk_boot_mark(0x190U);
+
+	if (dry_run) {
+		uart_puts_all("[mk] boot: dry run complete; not jumping\r\n");
+		s_boot_dryrun_ok = 1;
+		return;
+	}
 
 	jump_to_kernel((uint64_t) (uintptr_t) kernel_entry, handoff_fdt);
 }
 
 void mk_boot_linux(uint64_t fdt_ptr, uint64_t boot_lba)
 {
-	mk_boot_linux_common(fdt_ptr, boot_lba, 0, 0U);
+	mk_boot_linux_common(fdt_ptr, boot_lba, 0, 0U, 0);
+}
+
+/* Same load path, but stop before the jump so USB stays alive and the log
+ * ring can be read. Returns 1 when kernel, initrd and FDT were all ready. */
+int mk_boot_linux_dryrun(uint64_t fdt_ptr, uint64_t boot_lba)
+{
+	s_boot_dryrun_ok = 0;
+	mk_boot_linux_common(fdt_ptr, boot_lba, 0, 0U, 1);
+	return s_boot_dryrun_ok;
+}
+
+/* Read-only diagnostic for the USB console: print the staged extlinux.conf so
+ * the host can see what the on-device installer left in peacock_boot without
+ * attempting a boot (a failed boot parks with USB unserviced). */
+void mk_bootinfo_dump(uint64_t boot_lba)
+{
+	int n;
+
+	if (!mk_ext2_open(boot_lba, &s_ext2)) {
+		uart_puts_all("[mk] bootinfo: ext2 open failed\r\n");
+		return;
+	}
+
+	n = mk_ext2_load_file(&s_ext2, "extlinux/extlinux.conf",
+	                      (uint8_t *) s_conf_buf,
+	                      sizeof(s_conf_buf) - 1U);
+	if (n <= 0) {
+		uart_puts_all("[mk] bootinfo: extlinux/extlinux.conf missing\r\n");
+		return;
+	}
+	s_conf_buf[n] = '\0';
+	uart_puts_all("[mk] bootinfo: extlinux.conf follows\r\n");
+	uart_puts_all(s_conf_buf);
+	uart_puts_all("\r\n[mk] bootinfo: end\r\n");
 }
 
 void mk_boot_linux_override_kernel(uint64_t fdt_ptr, uint64_t boot_lba,
 				   const uint8_t *kernel_buf,
 				   uint32_t kernel_size)
 {
-	mk_boot_linux_common(fdt_ptr, boot_lba, kernel_buf, kernel_size);
+	mk_boot_linux_common(fdt_ptr, boot_lba, kernel_buf, kernel_size, 0);
 }

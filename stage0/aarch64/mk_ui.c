@@ -495,6 +495,7 @@ static void mk_ui_surface(volatile uint8_t *fb, uint32_t stride, uint32_t fb_w,
 	out->stride = stride;
 	out->width = fb_w;
 	out->height = fb_h;
+	out->bpp = 4U;
 }
 
 static void menu_draw_text_5x7(volatile uint8_t *fb, uint32_t stride,

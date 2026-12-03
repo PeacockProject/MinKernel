@@ -29,4 +29,8 @@ int mk_ext2_open(uint64_t part_lba, mk_ext2_t *ctx);
 int mk_ext2_load_file(const mk_ext2_t *ctx, const char *path,
 		      uint8_t *dst, uint32_t dst_max);
 
+/* Diagnostic: print one directory's entries (name, inode, mode, size) to the
+ * console. Not recursive; call again with a subdirectory path. */
+void mk_ext2_list_dir(const mk_ext2_t *ctx, const char *path);
+
 #endif /* MK_EXT2_H */

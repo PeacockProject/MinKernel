@@ -1,46 +1,32 @@
-/* qcom_gcc.c — just enough of the SM6125 global clock controller to power the
- * USB island, so fastboot has something to talk to.
+/* qcom_gcc.c — just enough of the Qualcomm global clock controller to power
+ * the USB island, so fastboot has something to talk to.
  *
- * WHY THIS EXISTS. The first USB attempt read dwc3's GSNPSID directly and hung
- * the phone. A read is not safe on this SoC: an access to a block whose power
- * domain is collapsed aborts on the bus exactly like a write does, and the CPU
- * never comes back. The USB registers cannot be *looked* at until the GDSC is
- * on and the branch clocks are ungated.
+ * WHY THIS EXISTS. The first USB attempt on SM6125 read dwc3's GSNPSID
+ * directly and hung the phone. A read is not safe there: an access to a block
+ * whose power domain is collapsed aborts on the bus exactly like a write does,
+ * and the CPU never comes back. The USB registers cannot be *looked* at until
+ * the GDSC is on and the branch clocks are ungated.
  *
- * Register map, from the ginkgo DTS and drivers/clk/qcom/gcc-sm6125.c:
+ * The register layout is per-SoC and lives in qcom_soc.h:
  *
- *     clock-controller@1400000   reg = <0x1400000 0x1f0000>
- *     usb30_prim_gdsc            .gdscr = 0x1a004
+ *   SM6125 (gcc-sm6125.c)          MSM8953 (gcc-msm8953.c)
+ *   GDSC            0x1a004        GDSC            0x3f078
+ *   MASTER          0x1a010        MASTER          0x3f000
+ *   SLEEP           0x1a014        SLEEP           0x3f004
+ *   MOCK_UTMI       0x1a018        MOCK_UTMI       0x3f008
+ *   SYS_NOC_AXI     0x1a080        PCNOC_AXI       0x3f038
+ *   CFG_NOC_AXI     0x1a084        PHY_CFG_AHB     0x3f080
+ *   AHB2PHY_USB     0x1d008        QUSB_REF        0x41030
  *
- *     GCC_USB30_PRIM_MASTER_CLK        0x1a010
- *     GCC_USB30_PRIM_SLEEP_CLK         0x1a014
- *     GCC_USB30_PRIM_MOCK_UTMI_CLK     0x1a018
- *     GCC_SYS_NOC_USB3_PRIM_AXI_CLK    0x1a080
- *     GCC_CFG_NOC_USB3_PRIM_AXI_CLK    0x1a084
- *     GCC_AHB2PHY_USB_CLK              0x1d008   (the PHY's AHB access)
- *
- * GCC itself is always clocked, so writing here is safe in a way that touching
- * USB directly is not.
- *
- * We deliberately do NOT reprogram the RCGs (the rate sources). ABL runs its own
- * fastboot, so the USB rates are already configured; re-deriving M/N/D dividers
- * from scratch is a large job to redo work that is very likely done. If the
- * controller misbehaves at the wrong speed later, that is where to look.
+ * We deliberately do NOT reprogram the RCGs (the rate sources). ABL runs its
+ * own fastboot, so the USB rates are already configured; re-deriving M/N/D
+ * dividers from scratch is a large job to redo work that is very likely done.
+ * If a branch refuses to come up, its parent RCG is the first thing to check.
  */
 
 #include "qcom_gcc.h"
+#include "qcom_soc.h"
 #include "qcom_uart.h"
-
-#define GCC_BASE                0x01400000UL
-
-#define GCC_USB30_PRIM_BCR      0x1A000
-#define GCC_USB30_PRIM_GDSCR    0x1A004
-#define GCC_USB30_PRIM_MASTER   0x1A010
-#define GCC_USB30_PRIM_SLEEP    0x1A014
-#define GCC_USB30_PRIM_MOCK_UTMI 0x1A018
-#define GCC_SYS_NOC_USB3_AXI    0x1A080
-#define GCC_CFG_NOC_USB3_AXI    0x1A084
-#define GCC_AHB2PHY_USB         0x1D008
 
 /* gdsc.c: clearing SW_COLLAPSE powers the domain up, PWR_ON reports it did. */
 #define GDSC_SW_COLLAPSE        (1U << 0)
@@ -63,19 +49,50 @@ static inline void w32(unsigned long a, uint32_t v)
 	__asm__ volatile("dsb sy" : : : "memory");
 }
 
-static int branch_enable(const char *name, uint32_t off)
+struct gcc_branch {
+	const char *name;
+	uint32_t    off;
+	/* BRANCH_VOTED clocks (PHY_CFG_AHB, QUSB_REF) never clear CLK_OFF in
+	 * the usual way; setting the enable bit is all we can observe. */
+	uint8_t     wait_for_halt;
+};
+
+static const struct gcc_branch usb_branches[] = {
+#if defined(MK_SOC_MSM8953)
+	{ "pcnoc_usb3_axi", QCOM_GCC_PCNOC_USB3_AXI_CBCR, 1U },
+	{ "usb30_master",   QCOM_GCC_USB30_MASTER_CBCR,   1U },
+	{ "usb30_sleep",    QCOM_GCC_USB30_SLEEP_CBCR,    1U },
+	{ "usb30_mock_utmi", QCOM_GCC_USB30_MOCK_UTMI_CBCR, 1U },
+	{ "usb_phy_cfg_ahb", QCOM_GCC_USB_PHY_CFG_AHB_CBCR, 0U },
+	{ "qusb_ref",       QCOM_GCC_QUSB_REF_CBCR,       0U },
+#else
+	{ "sys_noc_usb3_axi", QCOM_GCC_SYS_NOC_USB3_AXI_CBCR, 1U },
+	{ "cfg_noc_usb3_axi", QCOM_GCC_CFG_NOC_USB3_AXI_CBCR, 1U },
+	{ "usb30_master",   QCOM_GCC_USB30_MASTER_CBCR,   1U },
+	{ "usb30_sleep",    QCOM_GCC_USB30_SLEEP_CBCR,    1U },
+	{ "usb30_mock_utmi", QCOM_GCC_USB30_MOCK_UTMI_CBCR, 1U },
+	{ "ahb2phy_usb",    QCOM_GCC_AHB2PHY_USB_CBCR,    1U },
+#endif
+};
+
+static int branch_enable(const struct gcc_branch *b)
 {
 	uint32_t i;
 
-	w32(GCC_BASE + off, r32(GCC_BASE + off) | CBCR_ENABLE);
+	w32(QCOM_GCC_BASE + b->off,
+	    r32(QCOM_GCC_BASE + b->off) | CBCR_ENABLE);
+
+	if (b->wait_for_halt == 0U) {
+		return 1;
+	}
 
 	for (i = 0U; i < POLL_LIMIT; i++) {
-		if ((r32(GCC_BASE + off) & CBCR_CLK_OFF) == 0U) {
+		if ((r32(QCOM_GCC_BASE + b->off) & CBCR_CLK_OFF) == 0U) {
 			return 1;
 		}
 	}
 	uart_puts_all("[mk] gcc: branch stuck off: ");
-	uart_puts_all(name);
+	uart_puts_all(b->name);
 	uart_puts_all("\r\n");
 	return 0;
 }
@@ -84,20 +101,22 @@ int qcom_gcc_usb_enable(void)
 {
 	uint32_t i;
 	uint32_t val;
+	int failed = 0;
 
 	uart_puts_all("[mk] gcc: powering USB island\r\n");
 
 	/* GDSC first: with the domain collapsed, the branch registers below are
 	 * still reachable (they live in GCC) but the USB block they feed is not. */
-	val = r32(GCC_BASE + GCC_USB30_PRIM_GDSCR);
+	val = r32(QCOM_GCC_BASE + QCOM_GCC_USB30_GDSCR);
 	uart_puts_all("[mk] gcc: usb30 gdscr=0x");
 	uart_put_hex64(val);
 	uart_puts_all("\r\n");
 
 	if ((val & GDSC_PWR_ON) == 0U) {
-		w32(GCC_BASE + GCC_USB30_PRIM_GDSCR, val & ~GDSC_SW_COLLAPSE);
+		w32(QCOM_GCC_BASE + QCOM_GCC_USB30_GDSCR,
+		    val & ~GDSC_SW_COLLAPSE);
 		for (i = 0U; i < POLL_LIMIT; i++) {
-			if ((r32(GCC_BASE + GCC_USB30_PRIM_GDSCR) &
+			if ((r32(QCOM_GCC_BASE + QCOM_GCC_USB30_GDSCR) &
 			     GDSC_PWR_ON) != 0U) {
 				break;
 			}
@@ -111,30 +130,34 @@ int qcom_gcc_usb_enable(void)
 		uart_puts_all("[mk] gcc: usb30 GDSC already on\r\n");
 	}
 
-	/* Block reset (GCC_USB30_PRIM_BCR). dwc3-qcom asserts it, waits ~10 µs,
+	/* Block reset (GCC_USB30_BCR). dwc3-qcom asserts it, waits ~10 µs,
 	 * deasserts, before touching the core — so we do not inherit whatever
 	 * host/device state ABL left behind. */
 	{
 		volatile uint32_t spin;
-		w32(GCC_BASE + GCC_USB30_PRIM_BCR, 1U);
+		w32(QCOM_GCC_BASE + QCOM_GCC_USB30_BCR, 1U);
 		for (spin = 0U; spin < 20000U; spin++) {
 		}
-		w32(GCC_BASE + GCC_USB30_PRIM_BCR, 0U);
+		w32(QCOM_GCC_BASE + QCOM_GCC_USB30_BCR, 0U);
 		for (spin = 0U; spin < 20000U; spin++) {
 		}
 		uart_puts_all("[mk] gcc: usb30 BCR pulsed\r\n");
 	}
 
-	/* Interconnect paths before the controller's own clocks: the core cannot
-	 * complete a bus transaction whose NoC path is gated. */
-	(void)branch_enable("sys_noc_usb3_axi", GCC_SYS_NOC_USB3_AXI);
-	(void)branch_enable("cfg_noc_usb3_axi", GCC_CFG_NOC_USB3_AXI);
-	(void)branch_enable("usb30_master", GCC_USB30_PRIM_MASTER);
-	(void)branch_enable("usb30_sleep", GCC_USB30_PRIM_SLEEP);
-	(void)branch_enable("usb30_mock_utmi", GCC_USB30_PRIM_MOCK_UTMI);
-	/* The QUSB2 PHY is reached over AHB through ahb2phy; without this its
-	 * registers read back as garbage even with the GDSC on. */
-	(void)branch_enable("ahb2phy_usb", GCC_AHB2PHY_USB);
+	for (i = 0U; i < (sizeof(usb_branches) / sizeof(usb_branches[0])); i++) {
+		if (!branch_enable(&usb_branches[i])) {
+			failed = 1;
+		}
+	}
+
+#if defined(MK_SOC_MSM8953)
+	/* New bring-up on this SoC: do not read dwc3 through an unclocked
+	 * gate. A stalled branch is reported above and stage0 falls through
+	 * to the menu instead of taking a bus abort. */
+	if (failed) {
+		return 0;
+	}
+#endif
 
 	uart_puts_all("[mk] gcc: USB clocks enabled\r\n");
 	return 1;

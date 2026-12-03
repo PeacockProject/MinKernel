@@ -32,4 +32,10 @@ void mk_stage0_storage_probe_card(void);
 /* Clear a stuck CMD/DAT inhibit after a command that never completed. */
 void mk_stage0_storage_reset_lines(void);
 
+/* Re-identify the eMMC card after the bootloader handoff. full_reset also
+ * soft-resets the whole host controller, not just the CMD/DAT lines. Returns
+ * 1 when the card is selected and in transfer state. On SoCs that do not need
+ * it this is a no-op returning 0. */
+int mk_stage0_storage_reinit(int full_reset);
+
 #endif /* QCOM_STORAGE_H */

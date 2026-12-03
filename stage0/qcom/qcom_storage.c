@@ -1,12 +1,13 @@
-/* qcom_storage.c — read-only eMMC access on SM6125 (trinket), for stage0.
+/* qcom_storage.c — read-only eMMC access on Qualcomm MSM SoCs, for stage0.
  *
- * SM6125 sdhc_1 is an SDHCI-MSM v5 controller:
+ * The host controller address comes from qcom_soc.h:
  *
- *     mmc@4744000 {
- *         compatible = "qcom,sm6125-sdhci", "qcom,sdhci-msm-v5";
- *         reg = <0x04744000 0x1000>,   // "hc"    standard SDHCI registers
- *               <0x04745000 0x1000>;   // "cqhci" command queue (unused here)
- *     };
+ *     SM6125: mmc@4744000, qcom,sdhci-msm-v5, "hc" at 0x04744000
+ *     MSM8953: mmc@7824900, qcom,sdhci-msm-v4, "hc" at 0x07824900
+ *
+ * Both expose the same standard SDHCI register layout at the "hc" base, which
+ * is all this file touches. The vendor-specific DLL and power sequencing that
+ * differ between v4 and v5 are deliberately left as ABL programmed them.
  *
  * DESIGN: WE DO NOT RE-INITIALISE THE CONTROLLER OR THE CARD.
  *
@@ -27,8 +28,10 @@
 
 #include "qcom_storage.h"
 #include "qcom_uart.h"
+#include "qcom_compat.h"
+#include "qcom_soc.h"
 
-#define SDHC1_BASE      0x04744000UL
+#define SDHC1_BASE      QCOM_SDHC1_BASE
 
 /* Standard SDHCI register offsets (SD Host Controller Spec 3.00). */
 #define SDHCI_ARGUMENT          0x08
@@ -46,7 +49,25 @@
 #define SDHCI_HOST_CONTROL      0x28
 #define SDHCI_POWER_CONTROL     0x29
 #define SDHCI_CLOCK_CONTROL     0x2C
+#define SDHCI_TIMEOUT_CONTROL   0x2E
 #define SDHCI_SW_RESET          0x2F
+#define SDHCI_HOST_CONTROL2     0x3E
+
+#if defined(MK_SOC_MSM8953)
+/* Legacy MCI / vendor register window ("core" in the DT). */
+#define SDHC1_CORE              QCOM_SDHC1_CORE_BASE
+#define CORE_MCI_POWER          0x00
+#define CORE_MCI_CLK            0x04
+#define CORE_MCI_VERSION        0x50
+#define CORE_MCI_HC_MODE        0x78
+#define HC_MODE_EN              (1U << 0)
+#define FF_CLK_SW_RST_DIS       (1U << 13)
+/* Vendor-specific function register in the "hc" window. The POR value is
+ * what the working 6.16 msm8953 kernel programs before enabling HC mode; it
+ * clears the HS400 MCLK/SELECT_IN overrides back to default speed. */
+#define VENDOR_SPEC_FUNC        0x10C
+#define CORE_VENDOR_SPEC_POR    0xA9CU
+#endif
 
 /* SDHCI_CLOCK_CONTROL bits */
 #define CLK_INTERNAL_EN         (1U << 0)
@@ -65,11 +86,25 @@
 #define INT_ERROR               (1U << 15)
 
 /* COMMAND register encoding */
+#define CMD_RESP_NONE           0U
+#define CMD_RESP_LEN_136        (1U << 0)
 #define CMD_RESP_LEN_48         (2U << 0)
+#define CMD_RESP_LEN_48_BUSY    (3U << 0)
 #define CMD_CRC_CHECK           (1U << 3)
 #define CMD_INDEX_CHECK         (1U << 4)
 #define CMD_DATA_PRESENT        (1U << 5)
 #define MMC_READ_SINGLE_BLOCK   17U
+#define MMC_GO_IDLE_STATE       0U
+#define MMC_SEND_OP_COND        1U
+#define MMC_ALL_SEND_CID        2U
+#define MMC_SEND_RELATIVE_ADDR  3U
+#define MMC_SELECT_CARD         7U
+#define MMC_SEND_STATUS         13U
+#define MMC_SET_BLOCKLEN        16U
+
+/* eMMC OCR: 2.7-3.6 V, high capacity, sector addressing. */
+#define MMC_OCR_VALUE           0x60FF8080U
+#define MMC_OCR_BUSY            (1U << 31)
 
 /* TRANSFER_MODE bits */
 #define XFER_READ               (1U << 4)
@@ -98,6 +133,10 @@ static inline void mmio_w16(unsigned long addr, uint16_t v)
 static inline uint8_t mmio_r8(unsigned long addr)
 {
 	return *(volatile uint8_t *)addr;
+}
+static inline uint16_t mmio_r16(unsigned long addr)
+{
+	return *(volatile uint16_t *)addr;
 }
 static inline void mmio_w8(unsigned long addr, uint8_t v)
 {
@@ -130,6 +169,375 @@ static int wait_int(uint32_t mask)
 	}
 	return 0;
 }
+
+#if defined(MK_SOC_MSM8953)
+/*
+ * MSM8953 eMMC bring-up.
+ *
+ * On daisy, unlike ginkgo, ABL hands off a controller whose card does not
+ * answer any command: CMD17 and even broadcast CMD13 time out with no error
+ * interrupt at all. The plausible causes are (a) ABL left the controller in
+ * the legacy MCI register mode, where the SDHCI command doorbell at the "hc"
+ * window is not wired to the state machine, and/or (b) ABL left HS400 timing
+ * selected while the card itself was parked. Both are cheap to undo:
+ *
+ *   1. put the vendor function register back to its POR value (clears HS400
+ *      MCLK / SELECT_IN overrides),
+ *   2. set HC_MODE_EN and FF_CLK_SW_RST_DIS in the core window,
+ *   3. optionally soft-reset the whole host (clears clock/power control),
+ *   4. drive the SDHCI clock divider down to ~400 kHz for identification,
+ *   5. run the eMMC identification sequence (CMD0/1/2/3/7/16).
+ *
+ * The card ends up selected in transfer state in 1-bit default-speed mode,
+ * which is all a PIO single-sector reader needs. The kernel re-initialises
+ * the controller from scratch at handoff, so this state is not inherited.
+ */
+static uint32_t g_rca = 2U;
+static uint8_t  g_power_ctl = 0x0BU;
+
+static void emmc_spin_us(uint32_t us)
+{
+	volatile uint32_t i;
+
+	/* Rough busy-wait; only used for power-up and retry spacing. */
+	for (i = 0U; i < us * 200U; i++) {
+		__asm__ volatile("nop");
+	}
+}
+
+/* Program the card clock to at most khz using the SDHCI divider. Works from
+ * whatever base clock ABL left in GCC, which is the point: reconfiguring GCC
+ * would need the full clock driver. Returns 1 if the internal clock reports
+ * stable (proving the base clock really is running). */
+static int sdhci_set_clock_khz(uint32_t khz)
+{
+	uint32_t caps = mmio_r32(SDHC1_BASE + SDHCI_CAPABILITIES);
+	uint32_t base_mhz = (caps >> 8) & 0xFFU;
+	uint32_t n = 0U;
+	uint32_t clk;
+	uint32_t i;
+
+	if (base_mhz >= 1U && base_mhz <= 800U && khz != 0U) {
+		/* card = base / (2*N); round N up so the card never exceeds khz */
+		n = (base_mhz * 1000U + (2U * khz) - 1U) / (2U * khz);
+		if (n > 0x3FFU) {
+			n = 0x3FFU;
+		}
+	}
+
+	clk = ((n & 0xFFU) << 8) | (((n >> 8) & 0x3U) << 6);
+
+	/* Stop first so STABLE falling and rising is a real observation, not a
+	 * sticky bit left over from ABL. */
+	mmio_w32(SDHC1_BASE + SDHCI_CLOCK_CONTROL, 0U);
+	emmc_spin_us(1000U);
+	mmio_w32(SDHC1_BASE + SDHCI_CLOCK_CONTROL, clk | CLK_INTERNAL_EN);
+
+	for (i = 0U; i < POLL_LIMIT; i++) {
+		if ((mmio_r32(SDHC1_BASE + SDHCI_CLOCK_CONTROL) &
+		     CLK_INTERNAL_STABLE) != 0U) {
+			break;
+		}
+	}
+	if (i == POLL_LIMIT) {
+		uart_puts_all("[mk] emmc: internal clock never stable (base=");
+		uart_put_hex64(base_mhz);
+		uart_puts_all(" MHz)\r\n");
+		return 0;
+	}
+
+	mmio_w32(SDHC1_BASE + SDHCI_CLOCK_CONTROL,
+	         clk | CLK_INTERNAL_EN | CLK_SD_EN);
+	emmc_spin_us(1000U);
+
+	uart_puts_all("[mk] emmc: clock caps=");
+	uart_put_hex64(caps);
+	uart_puts_all(" div=");
+	uart_put_hex64(n);
+	uart_puts_all("\r\n");
+	return 1;
+}
+
+/* One command, no data stage. Returns 1 on completion without an error and
+ * copies the 48-bit response (if requested) into *resp. */
+static int sdhci_issue(uint32_t idx, uint32_t arg, uint32_t resp_type,
+		       uint32_t *resp)
+{
+	uint32_t i;
+	uint32_t st = 0U;
+
+	if (wait_clear(SDHC1_BASE + SDHCI_PRESENT_STATE,
+	               STATE_CMD_INHIBIT | STATE_DAT_INHIBIT) == 0) {
+		uart_puts_all("[mk] emmc: cmd ");
+		uart_put_hex64(idx);
+		uart_puts_all(" inhibited\r\n");
+		return 0;
+	}
+
+	mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+	mmio_w8(SDHC1_BASE + SDHCI_TIMEOUT_CONTROL, 0x0FU);
+	mmio_w32(SDHC1_BASE + SDHCI_ARGUMENT, arg);
+	mmio_w16(SDHC1_BASE + SDHCI_TRANSFER_MODE, 0U);
+	mmio_w16(SDHC1_BASE + SDHCI_COMMAND,
+	         (uint16_t)((idx << 8) | resp_type));
+
+	for (i = 0U; i < POLL_LIMIT; i++) {
+		st = mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS);
+		if ((st & (INT_CMD_COMPLETE | INT_ERROR)) != 0U) {
+			break;
+		}
+	}
+
+	if ((st & INT_CMD_COMPLETE) == 0U || (st & INT_ERROR) != 0U) {
+		uart_puts_all("[mk] emmc: cmd ");
+		uart_put_hex64(idx);
+		uart_puts_all(" failed int=");
+		uart_put_hex64(st);
+		uart_puts_all(" int16=");
+		uart_put_hex64(mmio_r16(SDHC1_BASE + SDHCI_INT_STATUS));
+		uart_puts_all(" pstate=");
+		uart_put_hex64(mmio_r32(SDHC1_BASE + SDHCI_PRESENT_STATE));
+		uart_puts_all("\r\n");
+		/* A timed-out command leaves CMD_INHIBIT set forever. Reset the
+		 * lines so the next attempt starts clean and the log keeps one
+		 * failure per real failure instead of a cascade. */
+		mmio_w8(SDHC1_BASE + SDHCI_SW_RESET, 0x06U);
+		for (i = 0U; i < POLL_LIMIT; i++) {
+			if ((mmio_r8(SDHC1_BASE + SDHCI_SW_RESET) & 0x06U) ==
+			    0U) {
+				break;
+			}
+		}
+		mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+		return 0;
+	}
+
+	if (resp != 0) {
+		*resp = mmio_r32(SDHC1_BASE + SDHCI_RESPONSE);
+	}
+	return 1;
+}
+
+/* eMMC CMD6 (SWITCH): write one EXT_CSD byte. The switch completes
+ * asynchronously, so wait for READY_FOR_DATA via CMD13 instead of relying on
+ * DAT0 busy signalling (CMD7's R1B busy wait times out on this controller). */
+static int sdhci_switch(uint32_t index, uint32_t value)
+{
+	uint32_t arg = (3U << 24) | (index << 16) | (value << 8);
+	uint32_t r1 = 0U;
+	uint32_t i;
+
+	if (!sdhci_issue(6U, arg,
+	                 CMD_RESP_LEN_48 | CMD_CRC_CHECK | CMD_INDEX_CHECK,
+	                 &r1)) {
+		return 0;
+	}
+	if ((r1 & (1U << 7)) != 0U) {       /* SWITCH_FUNC_ERR */
+		return 0;
+	}
+
+	for (i = 0U; i < 1000U; i++) {
+		if (!sdhci_issue(MMC_SEND_STATUS, g_rca << 16,
+		                 CMD_RESP_LEN_48 | CMD_CRC_CHECK |
+		                 CMD_INDEX_CHECK, &r1)) {
+			return 0;
+		}
+		/* READY_FOR_DATA && TRAN state */
+		if ((r1 & (1U << 8)) != 0U && ((r1 >> 9) & 0xFU) == 4U) {
+			return 1;
+		}
+		emmc_spin_us(1000U);
+	}
+	return 0;
+}
+
+/* CMD0/1/2/3/7/16, finish with CMD13 to prove the card reached transfer
+ * state. The card is left selected, 1-bit, default speed. */
+static int sdhci_card_init(void)
+{
+	uint32_t i;
+	uint32_t r3 = 0U;
+	uint32_t r6 = 0U;
+	uint32_t rca;
+
+	if (!sdhci_issue(MMC_GO_IDLE_STATE, 0U, CMD_RESP_NONE, 0)) {
+		return 0;
+	}
+	uart_puts_all("[mk] emmc: CMD0 ok\r\n");
+
+	/* CMD1 may report busy for a while after power-up; poll for the
+	 * power-up bit instead of failing on the first response. */
+	for (i = 0U; i < 100U; i++) {
+		if (!sdhci_issue(MMC_SEND_OP_COND, MMC_OCR_VALUE,
+		                 CMD_RESP_LEN_48, &r3)) {
+			return 0;
+		}
+		if ((r3 & MMC_OCR_BUSY) != 0U) {
+			break;
+		}
+		emmc_spin_us(1000U);
+	}
+	if ((r3 & MMC_OCR_BUSY) == 0U) {
+		uart_puts_all("[mk] emmc: card never became ready\r\n");
+		return 0;
+	}
+	uart_puts_all("[mk] emmc: CMD1 ok ocr=");
+	uart_put_hex64(r3);
+	uart_puts_all("\r\n");
+
+	if (!sdhci_issue(MMC_ALL_SEND_CID, 0U,
+	                 CMD_RESP_LEN_136 | CMD_CRC_CHECK, 0)) {
+		return 0;
+	}
+	uart_puts_all("[mk] emmc: CMD2 ok\r\n");
+
+	/* eMMC assigns the RCA the host puts in the argument (LK uses 2), and
+	 * the response echoes it. Sending 0 leaves the card without a usable
+	 * address even though the response looks plausible. */
+	if (!sdhci_issue(MMC_SEND_RELATIVE_ADDR, 2U << 16,
+	                 CMD_RESP_LEN_48 | CMD_CRC_CHECK | CMD_INDEX_CHECK,
+	                 &r6)) {
+		return 0;
+	}
+	rca = (r6 >> 16) & 0xFFFFU;
+	if (rca == 0U) {
+		rca = 2U;
+	}
+	g_rca = rca;
+	uart_puts_all("[mk] emmc: CMD3 ok rca=");
+	uart_put_hex64(rca);
+	uart_puts_all("\r\n");
+	emmc_spin_us(1000U);
+
+	/* CMD9 before selection, as LK does. */
+	if (!sdhci_issue(9U, rca << 16, CMD_RESP_LEN_136 | CMD_CRC_CHECK, 0)) {
+		return 0;
+	}
+	uart_puts_all("[mk] emmc: CMD9 ok\r\n");
+
+
+	if (!sdhci_issue(MMC_SELECT_CARD, rca << 16,
+	                 CMD_RESP_LEN_48 | CMD_CRC_CHECK |
+	                 CMD_INDEX_CHECK, 0)) {
+		return 0;
+	}
+	uart_puts_all("[mk] emmc: CMD7 ok\r\n");
+
+	/* ABL left the card in whatever bus width / timing it used. CMD0 does
+	 * not rewrite EXT_CSD, so put both back to the defaults the host is
+	 * now configured for: 1-bit bus, default speed. R1 (not R1B) plus a
+	 * CMD13 poll avoids depending on DAT0 busy signalling, which timed out
+	 * on this controller. */
+	if (!sdhci_switch(183U, 0U)) {      /* BUS_WIDTH = 1 bit */
+		uart_puts_all("[mk] emmc: BUS_WIDTH switch failed\r\n");
+		return 0;
+	}
+	uart_puts_all("[mk] emmc: bus width 1-bit\r\n");
+	if (!sdhci_switch(185U, 0U)) {      /* HS_TIMING = default speed */
+		uart_puts_all("[mk] emmc: HS_TIMING switch failed\r\n");
+		return 0;
+	}
+	uart_puts_all("[mk] emmc: default timing\r\n");
+
+	if (!sdhci_issue(MMC_SET_BLOCKLEN, 512U,
+	                 CMD_RESP_LEN_48 | CMD_CRC_CHECK | CMD_INDEX_CHECK,
+	                 0)) {
+		return 0;
+	}
+	uart_puts_all("[mk] emmc: CMD16 ok\r\n");
+
+	if (!sdhci_issue(MMC_SEND_STATUS, rca << 16,
+	                 CMD_RESP_LEN_48 | CMD_CRC_CHECK | CMD_INDEX_CHECK,
+	                 &r6)) {
+		return 0;
+	}
+	uart_puts_all("[mk] emmc: CMD13 ok status=");
+	uart_put_hex64(r6);
+	uart_puts_all("\r\n");
+	if (((r6 >> 9) & 0xFU) != 4U) {
+		uart_puts_all("[mk] emmc: card not in transfer state\r\n");
+		return 0;
+	}
+	return 1;
+}
+
+static int sdhci_host_prepare(int full_reset)
+{
+	uint32_t hc;
+	uint32_t i;
+
+	mmio_w32(SDHC1_BASE + VENDOR_SPEC_FUNC, CORE_VENDOR_SPEC_POR);
+
+	hc = mmio_r32(SDHC1_CORE + CORE_MCI_HC_MODE);
+	uart_puts_all("[mk] emmc: core ver=");
+	uart_put_hex64(mmio_r32(SDHC1_CORE + CORE_MCI_VERSION));
+	uart_puts_all(" hc_mode=");
+	uart_put_hex64(hc);
+	uart_puts_all(" mci_clk=");
+	uart_put_hex64(mmio_r32(SDHC1_CORE + CORE_MCI_CLK));
+	uart_puts_all("\r\n");
+	mmio_w32(SDHC1_CORE + CORE_MCI_HC_MODE,
+	         hc | HC_MODE_EN | FF_CLK_SW_RST_DIS);
+
+	if (full_reset) {
+		mmio_w8(SDHC1_BASE + SDHCI_SW_RESET, 0x01U);
+		for (i = 0U; i < POLL_LIMIT; i++) {
+			if ((mmio_r8(SDHC1_BASE + SDHCI_SW_RESET) & 0x01U) ==
+			    0U) {
+				break;
+			}
+		}
+		if (i == POLL_LIMIT) {
+			uart_puts_all("[mk] emmc: reset-all never completed\r\n");
+			return 0;
+		}
+		/* Reset All clears power and clock control. */
+		mmio_w8(SDHC1_BASE + SDHCI_POWER_CONTROL, g_power_ctl);
+		emmc_spin_us(1000U);
+	} else {
+		mk_stage0_storage_reset_lines();
+	}
+
+	mmio_w8(SDHC1_BASE + SDHCI_HOST_CONTROL, 0x00U); /* 1-bit, default */
+	mmio_w16(SDHC1_BASE + SDHCI_HOST_CONTROL2, 0x0000U);
+	mmio_w32(SDHC1_BASE + SDHCI_INT_ENABLE, 0xFFFFFFFFU);
+	mmio_w32(SDHC1_BASE + SDHCI_SIGNAL_ENABLE, 0U);
+
+	if (!sdhci_set_clock_khz(400U)) {
+		return 0;
+	}
+	return 1;
+}
+
+/* Re-run identification against the card ABL handed over. Returns 1 when the
+ * card is selected and in transfer state. */
+int mk_stage0_storage_reinit(int full_reset)
+{
+	uart_puts_all(full_reset ? "[mk] emmc: full re-init\r\n"
+	                          : "[mk] emmc: soft re-init\r\n");
+
+	if (!sdhci_host_prepare(full_reset)) {
+		return 0;
+	}
+	if (!sdhci_card_init()) {
+		return 0;
+	}
+
+	/* Identification is done at 400 kHz; 25 MHz default speed is the
+	 * fastest timing the card is guaranteed to accept before any EXT_CSD
+	 * bus-width/HS switch, and it keeps kernel loading practical. */
+	(void)sdhci_set_clock_khz(25000U);
+	g_storage_ready = 1U;
+	uart_puts_all("[mk] emmc: card ready\r\n");
+	return 1;
+}
+#else
+int mk_stage0_storage_reinit(int full_reset)
+{
+	(void)full_reset;
+	return 0;
+}
+#endif /* MK_SOC_MSM8953 */
 
 int mk_stage0_storage_init(void)
 {
@@ -181,8 +589,23 @@ int mk_stage0_storage_init(void)
 		}
 	}
 
-	g_storage_ready = 1U;
+#if defined(MK_SOC_MSM8953)
+	/* Daisy's ABL hands off the SDHCI controller in legacy MCI mode
+	 * (HC_MODE_EN == 0) with the card parked in ABL's bus/timing
+	 * configuration. A command doorbell in that state is ignored: CMD13 and
+	 * CMD17 both time out with no error bit. Only a full host reset after
+	 * switching HC mode makes commands execute again, so go straight to
+	 * that on this SoC. */
+	g_power_ctl = mmio_r8(SDHC1_BASE + SDHCI_POWER_CONTROL);
+	if ((g_power_ctl & 0x01U) == 0U) {
+		g_power_ctl = 0x0BU;
+	}
+	(void)mk_stage0_storage_reinit(1);
+#else
 	uart_puts_all("[mk] emmc: using the controller as ABL left it\r\n");
+#endif
+
+	g_storage_ready = 1U;
 	return 1;
 }
 
@@ -210,6 +633,8 @@ void mk_stage0_storage_dump(const char *tag)
 	uart_puts_all(tag ? tag : "?");
 	uart_puts_all(" clk=");
 	uart_put_hex64(mmio_r32(SDHC1_BASE + SDHCI_CLOCK_CONTROL) & 0xFFFFU);
+	uart_puts_all(" pw=");
+	uart_put_hex64(mmio_r8(SDHC1_BASE + SDHCI_POWER_CONTROL));
 	uart_puts_all(" pstate=");
 	uart_put_hex64(mmio_r32(SDHC1_BASE + SDHCI_PRESENT_STATE));
 	uart_puts_all(" hc=");
@@ -217,6 +642,23 @@ void mk_stage0_storage_dump(const char *tag)
 	uart_puts_all(" int=");
 	uart_put_hex64(mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS));
 	uart_puts_all("\r\n");
+#if defined(MK_SOC_MSM8953)
+	uart_puts_all("[mk] emmc/core ver=");
+	uart_put_hex64(mmio_r32(SDHC1_CORE + CORE_MCI_VERSION));
+	uart_puts_all(" hc_mode=");
+	uart_put_hex64(mmio_r32(SDHC1_CORE + CORE_MCI_HC_MODE));
+	uart_puts_all(" mci_clk=");
+	uart_put_hex64(mmio_r32(SDHC1_CORE + CORE_MCI_CLK));
+	uart_puts_all(" mci_pwr=");
+	uart_put_hex64(mmio_r32(SDHC1_CORE + CORE_MCI_POWER));
+	uart_puts_all(" vnd=");
+	uart_put_hex64(mmio_r32(SDHC1_BASE + VENDOR_SPEC_FUNC));
+	uart_puts_all(" hc2=");
+	uart_put_hex64(mmio_r16(SDHC1_BASE + SDHCI_HOST_CONTROL2));
+	uart_puts_all(" caps=");
+	uart_put_hex64(mmio_r32(SDHC1_BASE + SDHCI_CAPABILITIES));
+	uart_puts_all("\r\n");
+#endif
 }
 
 int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
@@ -245,6 +687,11 @@ int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
 
 	arg = g_block_addressed ? (uint32_t)lba : (uint32_t)(lba * 512ULL);
 
+	/* The data timeout counter is set by sdhci_issue() for command-only
+	 * transfers; this path writes the command register directly, so it
+	 * must program it too. A leftover 0 means the shortest timeout and a
+	 * 512-byte PIO read at 25 MHz is right at the edge. */
+	mmio_w8(SDHC1_BASE + SDHCI_TIMEOUT_CONTROL, 0x0FU);
 	mmio_w16(SDHC1_BASE + SDHCI_BLOCK_SIZE, 512U);
 	mmio_w16(SDHC1_BASE + SDHCI_BLOCK_COUNT, 1U);
 	mmio_w32(SDHC1_BASE + SDHCI_ARGUMENT, arg);
@@ -255,12 +702,21 @@ int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
 	                    CMD_INDEX_CHECK | CMD_DATA_PRESENT));
 
 	if (wait_int(INT_CMD_COMPLETE) == 0) {
-		uart_puts_all("[mk] emmc: CMD17 no completion\r\n");
+		uart_puts_all("[mk] emmc: CMD17 no completion int=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS));
+		uart_puts_all(" pstate=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_PRESENT_STATE));
+		uart_puts_all("\r\n");
 		mk_stage0_storage_reset_lines();
 		return 0;
 	}
 	if (wait_int(INT_BUF_READ_READY) == 0) {
-		uart_puts_all("[mk] emmc: no read-ready\r\n");
+		uart_puts_all("[mk] emmc: no read-ready int=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS));
+		uart_puts_all(" pstate=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_PRESENT_STATE));
+		uart_puts_all("\r\n");
+		mk_stage0_storage_reset_lines();
 		return 0;
 	}
 
@@ -324,6 +780,9 @@ void mk_stage0_storage_probe_card(void)
 
 void mk_stage0_storage_pet_wdt(void)
 {
-	/* No-op: ABL disables the APSS watchdog before jumping to the boot
-	 * image. See the note in qcom_storage.h before making this do work. */
+	/* ABL disables the APSS watchdog before jumping on ginkgo, but that
+	 * has not been confirmed on daisy, and petting a disabled watchdog is
+	 * harmless. A multi-megabyte ext2 read is exactly the kind of long
+	 * path that must not be interrupted by a bite. */
+	pet_wdt();
 }

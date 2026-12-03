@@ -19,7 +19,94 @@ endif
 STAGE0_OUT_DIR := out/stage0
 STAGE0_ELF := $(STAGE0_OUT_DIR)/mk-stage0.elf
 STAGE0_BIN := $(STAGE0_OUT_DIR)/mk-stage0.bin
+
+# Device selection has to happen BEFORE the object list. The qcom tree swaps
+# whole drivers per SoC family (the debug UART and USB backends are different
+# hardware), so the profile decides which objects are linked, not just which
+# packing layout is used.
 ifeq ($(SOC),qcom)
+DEVICE ?= ginkgo
+else
+DEVICE ?= oppo-a16
+endif
+DEVICE_PROFILE_MK := devices/$(DEVICE)/profile.mk
+BOOTIMG_OUT_DIR := out/bootimg
+BOOTIMG_NOKERNEL := $(BOOTIMG_OUT_DIR)/mk-$(DEVICE)-boot.img
+ifneq ("$(wildcard $(DEVICE_PROFILE_MK))","")
+include $(DEVICE_PROFILE_MK)
+endif
+
+ifeq ($(SOC),qcom)
+# sm6125 is the tree's original target; keep it as the default so a bare
+# `make SOC=qcom` still builds the ginkgo image. A device profile that sets
+# SOC_FAMILY overrides it before this point.
+SOC_FAMILY ?= sm6125
+ifeq ($(SOC_FAMILY),msm8953)
+QCOM_SOC_CPPFLAGS := -DMK_SOC_MSM8953=1
+QCOM_UART_OBJ := qcom_uart_blsp.o
+# Same dwc3 gadget as SM6125; only the clock/PHY bring-up differs.
+QCOM_USB_OBJ := qcom_usb.o
+else
+QCOM_SOC_CPPFLAGS := -DMK_SOC_SM6125=1
+QCOM_UART_OBJ := qcom_uart.o
+QCOM_USB_OBJ := qcom_usb.o
+endif
+
+# Bring-up markers for boards whose display is dead by the time stage0 runs.
+# BOOT_ENTRY_TEST cuts PS_HOLD as the first instruction (proves ABL jumped to
+# us at all); BOOT_LIVENESS_TEST waits ~10 s in C and then resets;
+# BOOT_PAINT_TEST paints the candidate framebuffer white from assembly and
+# holds ~5 s (answers "is the panel scanning that buffer?" with no C at all).
+# BOOT_PREMAIN_PAINT_TEST runs the full entry prologue (stack, vectors,
+# cache-off, BSS zero) and paints just before the C call, bisecting a silent
+# reset between entry.S and mk_stage0_main. BOOT_SKIP_CACHE_OFF omits the
+# entry cache clean/disable (MSM8953 EL1 bring-up probe). BOOT_STAGE_PAINT_TEST
+# paints white/red/blue/green at four prologue checkpoints and resets, so the
+# last color seen identifies the killing step in one boot. None belong in a
+# normal build.
+ifeq ($(BOOT_ENTRY_TEST),1)
+QCOM_SOC_CPPFLAGS += -DMK_BOOT_ENTRY_TEST=1
+endif
+ifeq ($(BOOT_LIVENESS_TEST),1)
+QCOM_SOC_CPPFLAGS += -DMK_BOOT_LIVENESS_TEST=1
+endif
+ifeq ($(BOOT_PAINT_TEST),1)
+QCOM_SOC_CPPFLAGS += -DMK_BOOT_PAINT_TEST=1
+endif
+ifeq ($(BOOT_PREMAIN_PAINT_TEST),1)
+QCOM_SOC_CPPFLAGS += -DMK_BOOT_PREMAIN_PAINT_TEST=1
+endif
+ifeq ($(BOOT_STAGE_PAINT_TEST),1)
+QCOM_SOC_CPPFLAGS += -DMK_BOOT_STAGE_PAINT_TEST=1
+endif
+ifeq ($(BOOT_PRE_C_PAINT_TEST),1)
+QCOM_SOC_CPPFLAGS += -DMK_BOOT_PRE_C_PAINT_TEST=1
+endif
+ifeq ($(C_SCREEN_TEST),1)
+QCOM_SOC_CPPFLAGS += -DMK_C_SCREEN_TEST=1
+endif
+ifeq ($(C_STAGE_PAINT_TEST),1)
+QCOM_SOC_CPPFLAGS += -DMK_C_STAGE_PAINT_TEST=1
+endif
+ifeq ($(PROGRESS_TEST),1)
+QCOM_SOC_CPPFLAGS += -DMK_PROGRESS_TEST=1
+endif
+ifeq ($(STEP_DIGIT_TEST),1)
+QCOM_SOC_CPPFLAGS += -DMK_STEP_DIGIT_TEST=1
+endif
+ifeq ($(FDT_FROM_IMAGE),1)
+QCOM_SOC_CPPFLAGS += -DMK_FDT_FROM_IMAGE=1
+endif
+ifeq ($(FB_SKIP_LIVE_MDP),1)
+QCOM_SOC_CPPFLAGS += -DMK_FB_SKIP_LIVE_MDP=1
+endif
+ifeq ($(BOOT_SKIP_CACHE_OFF),1)
+QCOM_SOC_CPPFLAGS += -DMK_BOOT_SKIP_CACHE_OFF=1
+endif
+ifeq ($(BOOT_SKIP_EL2_SAVE),1)
+QCOM_SOC_CPPFLAGS += -DMK_BOOT_SKIP_EL2_SAVE=1
+endif
+
 # The Qualcomm tree is a single stage0 image: unlike the MediaTek build there is
 # no separate kernel_payload with its own main, because ABL hands off with the
 # ARM64 Linux boot protocol and this IS the payload.
@@ -32,12 +119,12 @@ STAGE0_OBJS := \
 	$(STAGE0_OUT_DIR)/mk_fdt.o \
 	$(STAGE0_OUT_DIR)/mk_zlib_gzip.o \
 	$(STAGE0_OUT_DIR)/qcom_storage.o \
-	$(STAGE0_OUT_DIR)/qcom_uart.o \
+	$(STAGE0_OUT_DIR)/$(QCOM_UART_OBJ) \
 	$(STAGE0_OUT_DIR)/qcom_fb.o \
 	$(STAGE0_OUT_DIR)/qcom_spmi.o \
 	$(STAGE0_OUT_DIR)/qcom_keys.o \
 	$(STAGE0_OUT_DIR)/qcom_menu.o \
-	$(STAGE0_OUT_DIR)/qcom_usb.o \
+	$(STAGE0_OUT_DIR)/$(QCOM_USB_OBJ) \
 	$(STAGE0_OUT_DIR)/qcom_gcc.o \
 	$(STAGE0_OUT_DIR)/mk_menu.o \
 	$(STAGE0_OUT_DIR)/qcom_compat.o \
@@ -77,24 +164,24 @@ STAGE0_KPAYLOAD_OBJS := \
 	$(STAGE0_OUT_DIR)/mtk_usb.o \
 	$(STAGE0_OUT_DIR)/mk_ui.o \
 	$(STAGE0_OUT_DIR)/mk_menu.o
-DEVICE ?= oppo-a16
-DEVICE_PROFILE_MK := devices/$(DEVICE)/profile.mk
-BOOTIMG_OUT_DIR := out/bootimg
-BOOTIMG_NOKERNEL := $(BOOTIMG_OUT_DIR)/mk-$(DEVICE)-boot.img
 # Qualcomm ABL loads stage0 itself as the boot payload; there is no separate
 # kernel_payload. MediaTek packs the gzipped kpayload as the boot kernel.
 ifeq ($(SOC),qcom)
 BOOTIMG_STAGE0 := stage0
+ifdef DEVICE_APPEND_DTB
+# The bootloader needs a DTB in the kernel payload. The image stays a bare
+# arm64 Image; the appended trailer and 0x2C offset are what the loader's
+# appended-DTB lookup expects on uncompressed payloads.
+STAGE0_APPENDED_BIN := $(STAGE0_OUT_DIR)/mk-stage0-dtb.bin
+BOOTIMG_KERNEL_PAYLOAD ?= $(STAGE0_APPENDED_BIN)
+else
 BOOTIMG_KERNEL_PAYLOAD ?= $(STAGE0_BIN)
+endif
 else
 BOOTIMG_STAGE0 := stage0-kpayload
 BOOTIMG_KERNEL_PAYLOAD ?= $(STAGE0_KPAYLOAD_GZ)
 endif
 PACK_BOOTIMG ?= ./tools/pack-bootimg.sh
-
-ifneq ("$(wildcard $(DEVICE_PROFILE_MK))","")
-include $(DEVICE_PROFILE_MK)
-endif
 
 STAGE0_KPAYLOAD_CPPFLAGS :=
 ifdef PHOENIX_BOOTSTAGE
@@ -130,6 +217,16 @@ endif
 ifeq ($(HAS_FASTBOOT_USB),y)
 STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_HAS_FASTBOOT_USB=1
 endif
+# Menu auto-boot countdown in poll ticks. 0xFFFFFFFF means wait for a key.
+ifdef MENU_TIMEOUT_USB
+STAGE0_KPAYLOAD_CPPFLAGS += -DMK_MENU_TIMEOUT_USB=$(MENU_TIMEOUT_USB)
+endif
+# Devices that want the fastboot window to end at enumeration instead of
+# parking until a key press. Opt-in: ginkgo's fastboot loop doubles as its
+# interactive console and must keep its existing behaviour.
+ifeq ($(USB_AUTO_EXIT),y)
+STAGE0_KPAYLOAD_CPPFLAGS += -DMK_USB_AUTO_EXIT=1
+endif
 
 .PHONY: all clean stage0 stage0-clean stage0-kpayload bootimg-nokernel
 
@@ -138,7 +235,11 @@ all: stage0 bootimg-nokernel
 # On Qualcomm there is no separate kernel_payload: ABL hands off with the ARM64
 # Linux boot protocol, so stage0 IS the payload and builds as one image.
 ifeq ($(SOC),qcom)
+ifdef DEVICE_APPEND_DTB
+stage0: $(STAGE0_ELF) $(STAGE0_BIN) $(STAGE0_APPENDED_BIN)
+else
 stage0: $(STAGE0_ELF) $(STAGE0_BIN)
+endif
 else
 stage0: $(STAGE0_ELF) $(STAGE0_BIN) stage0-kpayload
 endif
@@ -149,11 +250,17 @@ $(STAGE0_OUT_DIR):
 $(BOOTIMG_OUT_DIR):
 	mkdir -p $@
 
+# These explicit rules are the MediaTek build's (they predate the qcom
+# pattern rules). They must not apply to SOC=qcom: an explicit rule wins over
+# the qcom pattern rule, which would silently drop MK_SOC_MSM8953 and
+# MK_DEVICE_NAME and build stage0.c for the wrong SoC.
+ifneq ($(SOC),qcom)
 $(STAGE0_OUT_DIR)/entry.o: $(STAGE0_DIR)/entry.S | $(STAGE0_OUT_DIR)
 	$(CLANG) -target aarch64-none-elf -ffreestanding -fno-stack-protector -nostdlib -c $< -o $@
 
 $(STAGE0_OUT_DIR)/stage0.o: $(STAGE0_DIR)/stage0.c | $(STAGE0_OUT_DIR)
 	$(CLANG) -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -std=c11 -Wall -Wextra -Werror -O2 -c $< -o $@
+endif
 
 # qcom links against kernel_payload.ld: the image ABL loads must carry the ARM64
 # Linux header and sit at text_offset, which linker.ld (a bare stage0 script)
@@ -187,8 +294,10 @@ $(STAGE0_OUT_DIR)/mk_boot.o: $(STAGE0_DIR)/mk_boot.c $(STAGE0_DIR)/mk_boot.h $(S
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
 endif
 
+ifneq ($(SOC),qcom)
 $(STAGE0_OUT_DIR)/mk_fdt.o: $(STAGE0_DIR)/mk_fdt.c $(STAGE0_DIR)/mk_fdt.h $(STAGE0_DIR)/mk_common.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
+endif
 
 $(STAGE0_OUT_DIR)/mk_wdt.o: $(STAGE0_DIR)/mk_wdt.c $(STAGE0_DIR)/mk_wdt.h $(STAGE0_DIR)/mk_common.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
@@ -204,10 +313,12 @@ endif
 
 STAGE0_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -O2 -mgeneral-regs-only -Istage0/common
 
-ZLIB_STAGE0_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -O2 -mgeneral-regs-only -DZ_SOLO -I$(STAGE0_DIR)
+ZLIB_STAGE0_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -O2 -mgeneral-regs-only -mstrict-align -DZ_SOLO -I$(STAGE0_DIR)
 
+ifneq ($(SOC),qcom)
 $(STAGE0_OUT_DIR)/mk_zlib_gzip.o: $(STAGE0_DIR)/mk_zlib_gzip.c $(STAGE0_DIR)/mk_zlib_gzip.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(ZLIB_STAGE0_CFLAGS) -c $< -o $@
+endif
 
 $(STAGE0_OUT_DIR)/zlib_inflate.o: $(STAGE0_DIR)/inflate.c | $(STAGE0_OUT_DIR)
 	$(CLANG) $(ZLIB_STAGE0_CFLAGS) -c $< -o $@
@@ -246,8 +357,10 @@ $(STAGE0_OUT_DIR)/mtk_usb.o: $(STAGE0_DIR)/mtk_usb.c $(STAGE0_DIR)/mtk_usb.h | $
 	$(CLANG) $(STAGE0_CFLAGS) -c $< -o $@
 
 # SoC-independent code shared with the Qualcomm port.
+ifneq ($(SOC),qcom)
 $(STAGE0_OUT_DIR)/mk_menu.o: stage0/common/mk_menu.c stage0/common/mk_menu.h stage0/common/peacock_logo_asset.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) -c $< -o $@
+endif
 
 $(STAGE0_OUT_DIR)/mk_ui.o: $(STAGE0_DIR)/mk_ui.c $(STAGE0_DIR)/mk_ui.h $(STAGE0_DIR)/mk_common.h stage0/common/peacock_logo_asset.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) -c $< -o $@
@@ -279,11 +392,14 @@ ifeq ($(SOC),qcom)
 QCOM_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin \
 	-fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror \
 	-Wno-unused-parameter -Wno-sign-compare -O2 -mgeneral-regs-only \
-	-DZ_SOLO -I$(STAGE0_DIR) -Istage0/common
+	-mstrict-align \
+	-DZ_SOLO -DMK_DEVICE_NAME=\"$(DEVICE)\" \
+	$(QCOM_SOC_CPPFLAGS) $(STAGE0_KPAYLOAD_CPPFLAGS) \
+	-I$(STAGE0_DIR) -Istage0/common
 
 $(STAGE0_OUT_DIR)/%.o: $(STAGE0_DIR)/%.S | $(STAGE0_OUT_DIR)
 	$(CLANG) -target aarch64-none-elf -ffreestanding -fno-stack-protector \
-		-nostdlib -c $< -o $@
+		-nostdlib $(QCOM_SOC_CPPFLAGS) -c $< -o $@
 
 $(STAGE0_OUT_DIR)/%.o: $(STAGE0_DIR)/%.c | $(STAGE0_OUT_DIR)
 	$(CLANG) $(QCOM_CFLAGS) -c $< -o $@
@@ -292,5 +408,14 @@ $(STAGE0_OUT_DIR)/%.o: $(STAGE0_DIR)/%.c | $(STAGE0_OUT_DIR)
 # so neither tree owns it and neither can quietly fork it.
 $(STAGE0_OUT_DIR)/%.o: stage0/common/%.c | $(STAGE0_OUT_DIR)
 	$(CLANG) $(QCOM_CFLAGS) -c $< -o $@
+
+# The loader reads a 32-bit appended-DTB offset from the arm64 Image header at
+# 0x2C. Leave the bare Image untouched and make a trailer copy.
+ifdef DEVICE_APPEND_DTB
+APPEND_DTB ?= ./tools/append-dtb.py
+
+$(STAGE0_APPENDED_BIN): $(STAGE0_BIN) $(DEVICE_APPEND_DTB) $(APPEND_DTB)
+	python3 $(APPEND_DTB) --kernel $(STAGE0_BIN) --dtb $(DEVICE_APPEND_DTB) --out $@
+endif
 
 endif

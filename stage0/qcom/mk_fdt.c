@@ -22,11 +22,27 @@
 /* Static helpers                                                     */
 /* ------------------------------------------------------------------ */
 
+/* FDT property values are only guaranteed to be 4-byte aligned. ABL can
+ * hand over with SCTLR.A=1, which turns a single 8-byte load of a 4-aligned
+ * value into an alignment fault (daisy: ESR 0x96000021, FAR inside the
+ * appended DTB). Two 32-bit loads keep every access naturally aligned. */
+static uint64_t be64_read_fdt(const uint8_t *p)
+{
+	/* Volatile is load-bearing: without it the optimiser folds the two
+	 * 32-bit reads back into one 8-byte ldr, which is exactly the
+	 * alignment fault this helper exists to avoid. Property values are
+	 * 4-byte aligned by the FDT spec. */
+	const volatile uint32_t *v = (const volatile uint32_t *) (const void *) p;
+
+	return ((uint64_t) __builtin_bswap32(v[0]) << 32) |
+	       (uint64_t) __builtin_bswap32(v[1]);
+}
+
 static void parse_reg(const uint8_t *buf, uint32_t len, simplefb_info_t *info)
 {
 	if (len >= 16) {
-		info->addr = be64_read(buf);
-		info->size = be64_read(buf + 8);
+		info->addr = be64_read_fdt(buf);
+		info->size = be64_read_fdt(buf + 8);
 	} else if (len >= 8) {
 		info->addr = (uint64_t) be32_read(buf);
 		info->size = (uint64_t) be32_read(buf + 4);
@@ -250,7 +266,7 @@ int mk_fdt_find_chosen_u64(const void *fdt, const char *prop_name, uint64_t *out
 		return 0;
 	}
 	if (len >= 8) {
-		*out_value = be64_read(value);
+		*out_value = be64_read_fdt(value);
 		return 1;
 	}
 	if (len >= 4) {

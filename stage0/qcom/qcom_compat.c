@@ -2,6 +2,7 @@
 
 #include "qcom_compat.h"
 #include "qcom_fb.h"
+#include "qcom_soc.h"
 
 /* --- restore hooks -------------------------------------------------------
  * All no-ops, and that is the point: this port reprograms no hardware. It
@@ -18,19 +19,19 @@ void mk_stage0_wdt_restore_for_linux(void) { }
 void mk_stage0_display_restore_for_linux(void) { }
 void mk_stage0_log_reset_watchdog_state(const char *tag) { (void)tag; }
 
-/* APSS watchdog, trinket.dtsi:1239 — reg = <0xf017000 0x1000>, bark 11000 ms.
+/* APSS watchdog. SM6125 uses trinket.dtsi's 0xf017000; MSM8953 uses
+ * msm8953-downstream.dtsi's qcom,wdt@b017000. Base from qcom_soc.h.
  *
- * This was an empty stub. It is implemented now for correctness, but note that
- * on THIS device it is not load-bearing: ABL hands over with the watchdog
- * DISABLED (WDT0_EN reads 0), which was verified on hardware. A watchdog bite
- * would reset the SoC rather than freeze it, so it does not explain the USB
- * hang — that remains a genuine CPU stall.
+ * On both devices this is not load-bearing: ABL hands over with the watchdog
+ * DISABLED (WDT0_EN reads 0), which was verified on ginkgo hardware. A
+ * watchdog bite would reset the SoC rather than freeze it, so it does not
+ * explain a USB hang — that is a genuine CPU stall.
  *
  * Offsets from the downstream msm_watchdog_v2 driver:
  *   WDT0_RST 0x04 (write 1 to pet)   WDT0_EN 0x08
  *   WDT0_BARK_TIME 0x10              WDT0_BITE_TIME 0x14
  */
-#define APSS_WDT_BASE   0x0F017000UL
+#define APSS_WDT_BASE   QCOM_WDT_BASE
 #define WDT0_RST        0x04U
 #define WDT0_EN         0x08U
 
@@ -39,6 +40,35 @@ void pet_wdt(void)
 	*(volatile uint32_t *)(APSS_WDT_BASE + WDT0_RST) = 1U;
 	__asm__ volatile("dsb sy" : : : "memory");
 }
+
+#if defined(MK_SOC_MSM8953)
+/* Unused IMEM word kept clear of the restart reason and ABL's own handoff
+ * data. Proved to survive a warm reset and a full ABL boot on daisy. */
+#define MK_BOOT_MARK_BASE   0x08600F00UL
+#define MK_BOOT_MARK_MAGIC  0x4D4B424FU  /* "MKBO" */
+
+void mk_boot_mark(uint32_t stage)
+{
+	*(volatile uint32_t *)(uintptr_t)MK_BOOT_MARK_BASE =
+		MK_BOOT_MARK_MAGIC;
+	*(volatile uint32_t *)(uintptr_t)(MK_BOOT_MARK_BASE + 4U) = stage;
+}
+
+void mk_boot_mark_detail(uint32_t value)
+{
+	*(volatile uint32_t *)(uintptr_t)(MK_BOOT_MARK_BASE + 8U) = value;
+}
+#else
+void mk_boot_mark(uint32_t stage)
+{
+	(void)stage;
+}
+
+void mk_boot_mark_detail(uint32_t value)
+{
+	(void)value;
+}
+#endif
 
 uint32_t mk_wdt_enabled(void);
 
@@ -76,6 +106,48 @@ void mk_ui_boot_status(const char *msg)
 	/* mk_boot.c already calls this at every stage, so painting here gives
 	 * progress reporting through the whole boot for free. */
 	qcom_fb_band(FB_CYAN);
+}
+
+/* --- console ring --------------------------------------------------------- */
+static char g_log_ring[MK_LOG_RING_SIZE];
+static uint32_t g_log_total;
+
+void mk_log_put(const char *s)
+{
+	while (s != 0 && *s != '\0') {
+		g_log_ring[g_log_total & (MK_LOG_RING_SIZE - 1U)] = *s;
+		g_log_total++;
+		s++;
+	}
+}
+
+uint32_t mk_log_total(void)
+{
+	return g_log_total;
+}
+
+uint32_t mk_log_read(uint32_t off, char *dst, uint32_t max)
+{
+	uint32_t total = g_log_total;
+	uint32_t start;
+	uint32_t len;
+	uint32_t i;
+
+	if (off >= total || dst == 0 || max == 0U) {
+		return 0U;
+	}
+	start = (total > MK_LOG_RING_SIZE) ? (total - MK_LOG_RING_SIZE) : 0U;
+	if (off < start) {
+		off = start;
+	}
+	len = total - off;
+	if (len > max) {
+		len = max;
+	}
+	for (i = 0U; i < len; i++) {
+		dst[i] = g_log_ring[(off + i) & (MK_LOG_RING_SIZE - 1U)];
+	}
+	return len;
 }
 
 /* --- console -------------------------------------------------------------- */

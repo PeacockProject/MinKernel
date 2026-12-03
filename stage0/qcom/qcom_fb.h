@@ -30,12 +30,20 @@ uint32_t qcom_fb_rows(void);
 /* Panel geometry, so callers can lay out against the real size instead of
  * hardcoding one. */
 /* Hand the raw surface to the shared menu renderer (stage0/common/mk_menu.c),
- * which is the same code the MediaTek port draws with. Stride is in BYTES. */
+ * which is the same code the MediaTek port draws with. Stride is in BYTES and
+ * bpp is BYTES per pixel. */
 void qcom_fb_surface(volatile uint8_t **fb, uint32_t *stride,
-                     uint32_t *w, uint32_t *h);
+                     uint32_t *w, uint32_t *h, uint32_t *bpp);
 
 uint32_t qcom_fb_width(void);
 uint32_t qcom_fb_height(void);
+uint32_t qcom_fb_bpp(void);    /* bytes per pixel: 2, 3 or 4 */
+uint32_t qcom_fb_stride(void); /* bytes per line */
+uint64_t qcom_fb_base(void);   /* physical address of the live scanout */
+
+/* Where the geometry came from: "mdp-live" (read back from the running MDP5
+ * pipe), "fdt-simplefb", "fallback", or "none". */
+const char *qcom_fb_origin(void);
 void qcom_fb_putc(char c);
 
 /* Clean the framebuffer out of the D-cache so what was written is what is
@@ -64,6 +72,26 @@ uint32_t qcom_sctlr(void);
 
 /* Paint the next band. Colour is 0x00RRGGBB. */
 void qcom_fb_band(uint32_t rgb);
+
+#if defined(MK_C_STAGE_PAINT_TEST)
+/* Debug-only checkpoint dwell, shared with stage0.c so the C-entry fill
+ * stays on screen long enough to count. */
+void c_stage_hold(void);
+#endif
+
+#if defined(MK_PROGRESS_TEST)
+/* Debug-only persistent progress meter. Repaints the panel with `step`/8 of
+ * the visible 7 MiB white over gray. No delay loop: the last completed
+ * checkpoint remains on screen, so a hang is read off the white fraction. */
+void qcom_fb_progress(unsigned step);
+#endif
+
+#if defined(MK_STEP_DIGIT_TEST)
+/* Debug-only: paint one huge digit (0-9) on the raw panel. Every checkpoint
+ * repaints the screen with its step number, so the last number visible is
+ * the exact checkpoint reached. No timing and nothing to estimate. */
+void qcom_fb_step_digit(unsigned step);
+#endif
 
 /* Fill the whole screen — used to clear ABL's splash so the bands are the only
  * thing on screen and cannot be confused with the stock logo. */

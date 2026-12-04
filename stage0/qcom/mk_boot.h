@@ -17,6 +17,15 @@ int mk_boot_linux_dryrun(uint64_t fdt_ptr, uint64_t boot_lba);
 void mk_boot_linux_override_kernel(uint64_t fdt_ptr, uint64_t boot_lba,
 				   const uint8_t *kernel_buf,
 				   uint32_t kernel_size);
+
+/* Boot an Android boot image (header v0) from the pseudo recovery region.
+ * Reads the image's kernel and ramdisk straight from eMMC, then uses the same
+ * decompress/FDT/jump path as the extlinux loader. Does not return on success;
+ * the dry-run variant stops before the jump and returns 1 when ready. */
+int mk_boot_android(uint64_t fdt_ptr, uint64_t recovery_lba,
+		    uint64_t recovery_size);
+int mk_boot_android_dryrun(uint64_t fdt_ptr, uint64_t recovery_lba,
+			   uint64_t recovery_size);
 void mk_stage0_display_restore_for_linux(void);
 void mk_stage0_msdc_snapshot_lk_state(void);
 void mk_stage0_msdc_restore_for_linux(void);

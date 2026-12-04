@@ -92,6 +92,16 @@ void mk_reset_psci(void);
 int mk_find_boot_partition(uint64_t *out_lba);
 void mk_bootinfo_dump(uint64_t boot_lba);
 
+/* Top-level GPT lookup. Used by the pseudo recovery partition, which lives
+ * inside the real boot_a partition rather than in a table of its own. */
+int mk_find_top_partition(const char *label, uint64_t *out_lba,
+                          uint64_t *out_count);
+
+/* Map the pseudo recovery partition to an absolute LBA and byte size.
+ * Returns 0 when the device profile has no recovery region or boot_a cannot
+ * hold it. */
+int mk_recovery_region(uint64_t *out_lba, uint64_t *out_size);
+
 /* --- console ring ---------------------------------------------------------
  * Every byte written to the console is also kept here, so a boot with no
  * working UART can still be read back over USB fastboot ("fastboot oem log").

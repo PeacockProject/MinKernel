@@ -42,6 +42,7 @@
 #include "qcom_fb.h"
 #include "qcom_compat.h"
 #include "qcom_storage.h"
+#include "mk_common.h"
 #include "mk_ext2.h"
 #include "mk_boot.h"
 
@@ -952,6 +953,22 @@ static dwc3_trb_t g_ep3_trb __attribute__((aligned(64)));   /* ep3: bulk IN  */
 #define BULK_MPS        512U
 static uint8_t g_bulk_out_buf[BULK_MPS] __attribute__((aligned(64)));
 static uint8_t g_bulk_in_buf[BULK_MPS] __attribute__((aligned(64)));
+
+/* Fastboot download staging. 32 MiB at 0x52000000 sits exactly between the
+ * initrd load area (0x50000000..0x52000000) and the FDT copy (0x54000000),
+ * so it never collides with anything the boot path keeps live. Only the
+ * recovery image is flashed from stage0; a full Android boot image is 21 MB
+ * and the pseudo recovery region it lands in is 32 MiB. */
+#define FB_DOWNLOAD_ADDR 0x52000000UL
+#define FB_DOWNLOAD_MAX  (32U * 1024U * 1024U)
+#define FB_SPARSE_MAGIC  0xED26FF3AU
+
+static uint32_t g_fb_download_expected;
+static uint32_t g_fb_download_received;
+static uint32_t g_fb_download_staged;
+static uint8_t  g_fb_download_active;
+static uint8_t  g_fb_download_zlp;
+static volatile uint8_t g_recovery_request;
 static uint8_t g_bulk_ready;
 static uint8_t g_ep0_trb_pad[48] __attribute__((used));
 static uint8_t g_setup_buf[64] __attribute__((aligned(64)));
@@ -1612,6 +1629,11 @@ int qcom_usb_boot_requested(void)
 	return (g_boot_request != 0U) ? 1 : 0;
 }
 
+int qcom_usb_recovery_requested(void)
+{
+	return (g_recovery_request != 0U) ? 1 : 0;
+}
+
 /* Bounded text builders for the PON/IMEM diagnostic replies. fastboot's host
  * buffer is 256 bytes including the tag, so keep every line below that. */
 static uint32_t dbg_str(char *dst, uint32_t off, const char *s)
@@ -1802,11 +1824,156 @@ static void hexdump_mem(uint32_t addr, uint32_t len)
 }
 
 
+/* Begin a fastboot download. The host sends exactly this many bytes as bulk
+ * OUT packets and then waits for OKAY; the data is staged in DRAM until a
+ * flash command consumes it. */
+static void fb_download_begin(uint32_t bytes)
+{
+	char hex[8];
+	uint32_t shift;
+	uint32_t o = 0U;
+
+	if (bytes > FB_DOWNLOAD_MAX) {
+		fb_reply("FAIL", "data too large");
+		return;
+	}
+
+	g_fb_download_expected = bytes;
+	g_fb_download_received = 0U;
+	g_fb_download_staged = 0U;
+	g_fb_download_zlp = 0U;
+
+	for (shift = 28U; shift <= 28U; shift -= 4U) {
+		uint32_t v = (bytes >> shift) & 0xFU;
+
+		hex[o++] = (char)((v < 10U) ? ('0' + v) : ('a' + (v - 10U)));
+		if (shift == 0U) {
+			break;
+		}
+	}
+	(void)fb_send_packet("DATA", (const uint8_t *)hex, 8U);
+
+	if (bytes == 0U) {
+		g_fb_download_active = 0U;
+		fb_reply("OKAY", "");
+		return;
+	}
+	g_fb_download_active = 1U;
+}
+
+/* Write the staged download to the pseudo recovery partition: boot_a plus the
+ * profile's recovery offset. Sparse images are rejected rather than
+ * misinterpreted -- PRP ships a plain Android boot image. */
+static void fb_flash_recovery(void)
+{
+	const uint8_t *src = (const uint8_t *)(uintptr_t)FB_DOWNLOAD_ADDR;
+	uint64_t lba = 0ULL;
+	uint64_t region_size = 0ULL;
+	uint32_t staged = g_fb_download_staged;
+	uint32_t sectors;
+	uint32_t tail;
+
+	if (staged == 0U) {
+		fb_reply("FAIL", "no image downloaded");
+		return;
+	}
+	if (le32_read(src) == FB_SPARSE_MAGIC) {
+		fb_reply("FAIL", "sparse images unsupported");
+		return;
+	}
+	if (!mk_recovery_region(&lba, &region_size)) {
+		fb_reply("FAIL", "recovery region unavailable");
+		return;
+	}
+	if ((uint64_t)staged > region_size) {
+		fb_reply("FAIL", "image too large for recovery region");
+		return;
+	}
+
+	uart_puts_all("[mk] fastboot: flash recovery lba=0x");
+	uart_puthex64_all(lba);
+	uart_puts_all(" bytes=0x");
+	uart_puthex64_all(staged);
+	uart_puts_all("\r\n");
+
+	sectors = staged / 512U;
+	tail = staged % 512U;
+
+	if (sectors != 0U &&
+	    !mk_stage0_storage_write_sectors(lba, src, sectors)) {
+		fb_reply("FAIL", "write failed");
+		return;
+	}
+	if (tail != 0U) {
+		uint8_t sec[512];
+
+		mk_memset(sec, 0, (uint32_t)sizeof(sec));
+		mk_memcpy(sec, src + (uint64_t)sectors * 512U, tail);
+		if (!mk_stage0_storage_write_sector(lba + sectors, sec)) {
+			fb_reply("FAIL", "write failed");
+			return;
+		}
+	}
+	if (!mk_stage0_storage_flush()) {
+		fb_reply("FAIL", "flush failed");
+		return;
+	}
+
+	g_fb_download_staged = 0U;
+	uart_puts_all("[mk] fastboot: recovery write complete\r\n");
+	fb_reply("OKAY", "");
+}
+
 void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 {
 	uint32_t i;
 
 	g_cmd_count++;
+
+	/* A download turns every bulk OUT packet into image bytes. Stay quiet
+	 * per packet: printing 40k command lines to the UART would take longer
+	 * than the transfer itself. */
+	if (g_fb_download_active != 0U) {
+		uint32_t remaining = g_fb_download_expected - g_fb_download_received;
+
+		/* A zero-length packet terminates a transfer whose length is an
+		 * exact multiple of the bulk max packet. The expected size is
+		 * already known, so it carries no information. */
+		if (len == 0U) {
+			return;
+		}
+		if (len > remaining) {
+			g_fb_download_active = 0U;
+			g_fb_download_staged = 0U;
+			fb_reply("FAIL", "download overrun");
+			return;
+		}
+		mk_memcpy((uint8_t *)(uintptr_t)FB_DOWNLOAD_ADDR +
+			  g_fb_download_received, buf, len);
+		g_fb_download_received += len;
+		pet_wdt();
+		if (g_fb_download_received == g_fb_download_expected) {
+			g_fb_download_active = 0U;
+			g_fb_download_staged = g_fb_download_received;
+			/* A length that is an exact multiple of the bulk max
+			 * packet can be terminated by a zero-length packet.
+			 * Allow exactly one to be swallowed before the next
+			 * command. */
+			g_fb_download_zlp = 1U;
+			fb_reply("OKAY", "");
+		}
+		return;
+	}
+
+	/* Swallow the optional terminating zero-length packet, but never let
+	 * it fall through as an empty command: that would queue a FAIL reply
+	 * which the host reads as the answer to its next command. */
+	if (g_fb_download_zlp != 0U) {
+		g_fb_download_zlp = 0U;
+		if (len == 0U) {
+			return;
+		}
+	}
 
 	/* Diagnostic: the fastboot loop keeps the framebuffer quiet during
 	 * enumeration (draws there previously broke control transfers). Once
@@ -1844,6 +2011,62 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 		fb_reply("OKAY", "MinKernel");
 	} else if (cmd_is(buf, len, "getvar:serialno")) {
 		fb_reply("OKAY", "MinKernel-msm8953");
+	} else if (cmd_is(buf, len, "getvar:max-download-size")) {
+		/* fastboot parses these as C integers: without the 0x prefix
+		 * "02000000" is decimal 2000000, and the host sparsifies the
+		 * image into 2 MB chunks. ABL answers 0x1fe00000; match it. */
+		char line[16];
+		uint32_t o;
+
+		line[0] = '0';
+		line[1] = 'x';
+		o = dbg_hex32(line, 2U, FB_DOWNLOAD_MAX);
+		line[o] = '\0';
+		fb_reply("OKAY", line);
+	} else if (cmd_is(buf, len, "getvar:partition-size:recovery")) {
+		uint64_t lba = 0ULL;
+		uint64_t size = 0ULL;
+
+		if (mk_recovery_region(&lba, &size) && size <= 0xFFFFFFFFULL) {
+			char line[16];
+			uint32_t o;
+
+			line[0] = '0';
+			line[1] = 'x';
+			o = dbg_hex32(line, 2U, (uint32_t)size);
+			line[o] = '\0';
+			fb_reply("OKAY", line);
+		} else {
+			fb_reply("OKAY", "");
+		}
+	} else if (cmd_is(buf, len, "getvar:partition-type:recovery")) {
+		fb_reply("OKAY", "raw");
+	} else if (cmd_is(buf, len, "getvar:has-slot:recovery")) {
+		fb_reply("OKAY", "no");
+	} else if (cmd_is(buf, len, "getvar:is-logical:recovery")) {
+		fb_reply("OKAY", "no");
+	} else if (cmd_is(buf, len, "getvar:slot-count")) {
+		fb_reply("OKAY", "0");
+	} else if (cmd_is(buf, len, "getvar:is-userspace")) {
+		fb_reply("OKAY", "no");
+	} else if (cmd_is(buf, len, "download:")) {
+		uint32_t off = 9U;
+		uint32_t bytes = 0U;
+
+		if (!parse_hex_token(buf, len, &off, &bytes)) {
+			fb_reply("FAIL", "bad download size");
+		} else {
+			fb_download_begin(bytes);
+		}
+	} else if (len == 14U && cmd_is(buf, len, "flash:recovery")) {
+		fb_flash_recovery();
+	} else if (cmd_is(buf, len, "flash:")) {
+		fb_reply("FAIL", "only recovery is flashable from stage0");
+	} else if (cmd_is(buf, len, "erase:recovery")) {
+		/* Nothing to erase: an empty region fails the ANDROID! magic
+		 * check and the menu falls back to fastboot. Report success so
+		 * scripts that erase first keep moving. */
+		fb_reply("OKAY", "");
 	} else if (cmd_is(buf, len, "oem set-fastboot-g2")) {
 		/* Experiment: encode the same reason with the GEN2 shift/width
 		 * (PM6125 style) in case ABL expects a different layout than
@@ -1974,6 +2197,71 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 			mk_bootinfo_dump(lba);
 			fb_reply("OKAY", "see oem log");
 		}
+	} else if (cmd_is(buf, len, "oem wtest")) {
+		/* One-sector write/readback at the start of the pseudo recovery
+		 * region. The PRP image overwrites this area anyway, so a failed
+		 * experiment cannot damage anything. Prints the card's R1 in the
+		 * log ring on failure. */
+		uint64_t lba = 0ULL;
+		uint64_t size = 0ULL;
+		uint8_t sec[512];
+		static uint8_t multi[8U * 512U];
+		static uint8_t rb[8U * 512U];
+		uint32_t i;
+		int ok;
+		int multi_ok = 1;
+		int match = 1;
+
+		if (!mk_recovery_region(&lba, &size)) {
+			fb_reply("FAIL", "recovery region unavailable");
+		} else {
+			for (i = 0U; i < 512U; i++) {
+				sec[i] = (uint8_t)((i * 7U) + 0xA5U);
+			}
+			ok = mk_stage0_storage_write_sector(lba, sec);
+			if (ok) {
+				if (!mk_stage0_storage_read_sector(lba, rb)) {
+					match = 0;
+				} else {
+					for (i = 0U; i < 512U; i++) {
+						if (rb[i] != sec[i]) {
+							match = 0;
+							break;
+						}
+					}
+				}
+			}
+
+			for (i = 0U; i < sizeof(multi); i++) {
+				multi[i] = (uint8_t)((i * 13U) + 0x5AU);
+			}
+			multi_ok = mk_stage0_storage_write_sectors(lba + 8ULL,
+			                                           multi, 8U);
+			if (multi_ok) {
+				for (i = 0U; i < 8U; i++) {
+					if (!mk_stage0_storage_read_sector(
+					            lba + 8ULL + i, rb)) {
+						multi_ok = 0;
+						break;
+					}
+					if (rb[0] != multi[i * 512U] ||
+					    rb[511] != multi[(i * 512U) + 511U]) {
+						multi_ok = 0;
+						break;
+					}
+				}
+			}
+
+			if (!ok) {
+				fb_reply("FAIL", "write failed; see oem log");
+			} else if (!match) {
+				fb_reply("FAIL", "readback mismatch; see oem log");
+			} else if (!multi_ok) {
+				fb_reply("FAIL", "multi write failed; see oem log");
+			} else {
+				fb_reply("OKAY", "write+readback ok");
+			}
+		}
 	} else if (cmd_is(buf, len, "oem poke ")) {
 		uint32_t off = 9U;
 		uint32_t addr = 0U;
@@ -2024,6 +2312,25 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 		 * immediately, without a key press at the menu. */
 		fb_reply("OKAY", "");
 		g_boot_request = 1U;
+	} else if (cmd_is(buf, len, "oem recoverydry")) {
+		/* Load the recovery image and stop at the jump point, keeping
+		 * USB alive so "oem log" can show why it would or would not
+		 * boot. */
+		uint64_t rec_lba = 0ULL;
+		uint64_t rec_size = 0ULL;
+
+		fb_reply("OKAY", "loading; read oem log");
+		if (mk_recovery_region(&rec_lba, &rec_size) &&
+		    mk_boot_android_dryrun(mk_stage0_fdt_ptr(), rec_lba,
+					   rec_size)) {
+			uart_puts_all("[mk] recoverydry: OK\r\n");
+		} else {
+			uart_puts_all("[mk] recoverydry: FAILED\r\n");
+		}
+	} else if (cmd_is(buf, len, "oem recovery")) {
+		/* Leave fastboot and boot the PRP recovery image directly. */
+		fb_reply("OKAY", "");
+		g_recovery_request = 1U;
 	} else if (cmd_is(buf, len, "oem reboot-bootloader")) {
 		/* Set the PMIC restart reason and reset. ABL comes back in its
 		 * own fastboot, which is the only place a new boot image can be
@@ -2031,6 +2338,19 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 		 * on every test cycle. Reply first so the host sees OKAY. */
 		fb_reply("OKAY", "");
 		mk_reboot_to_fastboot();
+	} else if (cmd_is(buf, len, "reboot-bootloader")) {
+		fb_reply("OKAY", "");
+		mk_reboot_to_fastboot();
+	} else if (cmd_is(buf, len, "reboot bootloader")) {
+		fb_reply("OKAY", "");
+		mk_reboot_to_fastboot();
+	} else if (cmd_is(buf, len, "reboot-recovery") ||
+		   cmd_is(buf, len, "reboot recovery")) {
+		fb_reply("OKAY", "");
+		g_recovery_request = 1U;
+	} else if (len == 6U && cmd_is(buf, len, "reboot")) {
+		fb_reply("OKAY", "");
+		mk_reset_pshold();
 	} else if (cmd_is(buf, len, "oem reboot-warm")) {
 		/* Stock Android path when the PMIC cannot store a hard-reset
 		 * reason: warm reset, PON spare untouched. */
@@ -2164,9 +2484,14 @@ void qcom_usb_handle_event(uint32_t evt)
 			dma_inval(&g_ep2_trb, sizeof(g_ep2_trb));
 			dma_inval(g_bulk_out_buf, BULK_MPS);
 			got = BULK_MPS - (g_ep2_trb.size & 0xFFFFFFU);
-			uart_puts_all("[mk] usb: bulk OUT len=0x");
-			uart_put_hex64(got);
-			uart_puts_all("\r\n");
+			/* One log line per command is useful; one per 512-byte
+			 * packet during a 21 MB download is tens of thousands of
+			 * UART writes, slow enough to stall the transfer. */
+			if (g_fb_download_active == 0U) {
+				uart_puts_all("[mk] usb: bulk OUT len=0x");
+				uart_put_hex64(got);
+				uart_puts_all("\r\n");
+			}
 			qcom_usb_bulk_rx(g_bulk_out_buf, got);
 			bulk_out_arm();
 		} else if (ep == 3U) {

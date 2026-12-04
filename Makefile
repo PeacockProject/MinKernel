@@ -211,6 +211,14 @@ endif
 ifdef ROOT_LABEL
 STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_ROOT_LABEL=\"$(ROOT_LABEL)\"
 endif
+# Pseudo recovery region inside a container partition (daisy: boot_a). Both
+# values are byte offsets/sizes; stage0 maps them to sectors at runtime.
+ifdef RECOVERY_OFFSET
+STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_RECOVERY_OFFSET=$(RECOVERY_OFFSET)
+endif
+ifdef RECOVERY_SIZE
+STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_RECOVERY_SIZE=$(RECOVERY_SIZE)
+endif
 ifdef LCM_BOOT_NAME
 STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_LCM_BOOT_NAME=\"$(LCM_BOOT_NAME)\"
 endif

@@ -14,6 +14,7 @@
 #include "mk_fdt.h"
 #include "mk_ext2.h"
 #include "qcom_compat.h"
+#include "qcom_storage.h"
 #include "qcom_soc.h"
 #include "mk_zlib_gzip.h"
 
@@ -1419,20 +1420,16 @@ static extlinux_entry_t s_entry;
 
 static int s_boot_dryrun_ok;
 
-static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
-				 const uint8_t *kernel_override,
-				 uint32_t kernel_override_size,
-				 int dry_run)
+/* Decompress an arm64 Image.gz, place the initramfs, patch the FDT and jump.
+ * Both the extlinux path and the Android boot-image path end here; only the
+ * source of the kernel/initrd bytes and the cmdline differ. */
+static void mk_boot_payload(uint64_t fdt_ptr,
+			    const uint8_t *kernel_src, uint32_t kernel_src_size,
+			    uint32_t initrd_size, const char *append,
+			    int dry_run)
 {
-	uint8_t *gz_stage    = (uint8_t *) (uintptr_t) MK_GZIP_STAGE_ADDR;
 	uint8_t *kernel_base = (uint8_t *) (uintptr_t) MK_KERNEL_BASE;
-	uint8_t *initrd_buf  = (uint8_t *) (uintptr_t) MK_INITRD_ADDR;
-	const uint8_t *kernel_src;
-	uint32_t kernel_src_size;
-	int      gz_size = 0;
 	int      decomp_size;
-	int      initrd_size;
-	int      conf_size;
 	uint64_t text_offset;
 	uint64_t img_size;
 	uint32_t img_magic;
@@ -1446,72 +1443,13 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 	uart_puts_all("[mk] boot: start\r\n");
 	mk_boot_mark(0x100U);
 
-	if (!mk_ext2_open(boot_lba, &s_ext2)) {
-		uart_puts_all("[mk] boot: ext2 open failed\r\n");
+	if (kernel_src == 0 || kernel_src_size == 0U) {
+		uart_puts_all("[mk] boot: empty kernel\r\n");
 		return;
 	}
-	mk_boot_mark(0x110U);
-
-	conf_size = mk_ext2_load_file(&s_ext2, "extlinux/extlinux.conf",
-				      (uint8_t *) s_conf_buf,
-				      sizeof(s_conf_buf) - 1U);
-	if (conf_size <= 0) {
-		uart_puts_all("[mk] boot: extlinux.conf not found\r\n");
+	if (initrd_size == 0U) {
+		uart_puts_all("[mk] boot: empty initramfs\r\n");
 		return;
-	}
-	s_conf_buf[conf_size] = '\0';
-	mk_boot_mark(0x120U);
-
-	if (!parse_extlinux(s_conf_buf, mk_strlen(s_conf_buf), &s_entry)) {
-		uart_puts_all("[mk] boot: extlinux parse failed\r\n");
-		return;
-	}
-	mk_boot_mark(0x130U);
-
-	uart_puts_all("[mk] boot: kernel=");
-	if (kernel_override != 0U) {
-		uart_puts_all("(staged override)");
-	} else {
-		uart_puts_all(s_entry.kernel);
-	}
-	uart_puts_all("\r\n");
-
-	if (kernel_override != 0U) {
-		if (kernel_override_size == 0U) {
-			uart_puts_all("[mk] boot: staged kernel empty\r\n");
-			return;
-		}
-		uart_puts_all("[mk] boot: staged kernel size=0x");
-		uart_puthex64_all((uint64_t) kernel_override_size);
-		uart_puts_all("\r\n");
-		/*
-		 * g_fastboot_download_buf lives at ~0x491B6000, above
-		 * kernel_base (0x49000000).  The gzip decompressor writes
-		 * output upward from kernel_base; after ~1.7 MB of output it
-		 * reaches the source buffer and starts corrupting un-consumed
-		 * compressed data, silently producing a garbage kernel image.
-		 * Copy the staged payload to gz_stage (0x4C000000) first —
-		 * the same address the normal eMMC path uses — so source and
-		 * destination regions are fully disjoint.
-		 */
-		if (kernel_override_size > MK_GZIP_MAX_SIZE) {
-			uart_puts_all("[mk] boot: staged kernel too large for gz_stage\r\n");
-			return;
-		}
-		uart_puts_all("[mk] boot: staged copy to gz_stage\r\n");
-		mk_memcpy(gz_stage, kernel_override, kernel_override_size);
-		kernel_src = gz_stage;
-		kernel_src_size = kernel_override_size;
-	} else {
-		/* Load kernel (Image.gz) into gzip staging area. */
-		gz_size = mk_ext2_load_file(&s_ext2, s_entry.kernel,
-					    gz_stage, MK_GZIP_MAX_SIZE);
-		if (gz_size <= 0) {
-			uart_puts_all("[mk] boot: kernel load failed\r\n");
-			return;
-		}
-		kernel_src = gz_stage;
-		kernel_src_size = (uint32_t) gz_size;
 	}
 	mk_boot_mark(0x140U);
 	mk_boot_mark_detail(kernel_src_size);
@@ -1663,23 +1601,16 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 			   ((uint64_t) (uintptr_t) kernel_entry + img_size) :
 			   kernel_end;
 
-	/* Load initramfs. */
+	/* The caller has already placed the initramfs at MK_INITRD_ADDR. */
 	mk_ui_boot_status("Loading initramfs");
-	uart_puts_all("[mk] boot: initrd=");
-	uart_puts_all(s_entry.initrd);
+	uart_puts_all("[mk] boot: initrd_size=0x");
+	uart_puthex64_all((uint64_t) initrd_size);
 	uart_puts_all("\r\n");
-
-	initrd_size = mk_ext2_load_file(&s_ext2, s_entry.initrd,
-					initrd_buf, MK_INITRD_MAX_SIZE);
-	if (initrd_size <= 0) {
-		uart_puts_all("[mk] boot: initramfs load failed\r\n");
-		return;
-	}
 	mk_boot_mark(0x170U);
-	mk_boot_mark_detail((uint32_t) initrd_size);
+	mk_boot_mark_detail(initrd_size);
 
 	initrd_start = MK_INITRD_ADDR;
-	initrd_end   = MK_INITRD_ADDR + (uint64_t) (uint32_t) initrd_size;
+	initrd_end   = MK_INITRD_ADDR + (uint64_t) initrd_size;
 
 	uart_puts_all("[mk] boot: initrd_end=0x");
 	uart_puthex64_all(initrd_end);
@@ -1688,7 +1619,7 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 	mk_ui_boot_status("Patching device tree");
 	build_effective_bootargs(s_bootargs_effective,
 				(uint32_t) sizeof(s_bootargs_effective),
-				s_entry.append);
+				append);
 	uart_puts_all("[mk] boot: fdt patch minimal\r\n");
 	if (!fdt_patch((const uint8_t *) (uintptr_t) fdt_ptr,
 		       (uint8_t *) (uintptr_t) MK_FDT_COPY_ADDR,
@@ -1745,6 +1676,229 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 	}
 
 	jump_to_kernel((uint64_t) (uintptr_t) kernel_entry, handoff_fdt);
+}
+
+/* extlinux loader: parse peacock_boot, load Image.gz and initrd, then hand off
+ * through the shared payload path. */
+static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
+				 const uint8_t *kernel_override,
+				 uint32_t kernel_override_size,
+				 int dry_run)
+{
+	uint8_t *gz_stage = (uint8_t *) (uintptr_t) MK_GZIP_STAGE_ADDR;
+	uint8_t *initrd_buf = (uint8_t *) (uintptr_t) MK_INITRD_ADDR;
+	const uint8_t *kernel_src;
+	uint32_t kernel_src_size;
+	int gz_size;
+	int initrd_size;
+	int conf_size;
+
+	uart_puts_all("[mk] boot: extlinux\r\n");
+
+	if (!mk_ext2_open(boot_lba, &s_ext2)) {
+		uart_puts_all("[mk] boot: ext2 open failed\r\n");
+		return;
+	}
+	mk_boot_mark(0x110U);
+
+	conf_size = mk_ext2_load_file(&s_ext2, "extlinux/extlinux.conf",
+				      (uint8_t *) s_conf_buf,
+				      sizeof(s_conf_buf) - 1U);
+	if (conf_size <= 0) {
+		uart_puts_all("[mk] boot: extlinux.conf not found\r\n");
+		return;
+	}
+	s_conf_buf[conf_size] = '\0';
+	mk_boot_mark(0x120U);
+
+	if (!parse_extlinux(s_conf_buf, mk_strlen(s_conf_buf), &s_entry)) {
+		uart_puts_all("[mk] boot: extlinux parse failed\r\n");
+		return;
+	}
+	mk_boot_mark(0x130U);
+
+	uart_puts_all("[mk] boot: kernel=");
+	if (kernel_override != 0U) {
+		uart_puts_all("(staged override)");
+	} else {
+		uart_puts_all(s_entry.kernel);
+	}
+	uart_puts_all("\r\n");
+
+	if (kernel_override != 0U) {
+		if (kernel_override_size == 0U) {
+			uart_puts_all("[mk] boot: staged kernel empty\r\n");
+			return;
+		}
+		if (kernel_override_size > MK_GZIP_MAX_SIZE) {
+			uart_puts_all("[mk] boot: staged kernel too large for gz_stage\r\n");
+			return;
+		}
+		/* Keep source and decompression destination disjoint: the
+		 * decompressor writes upward from kernel_base, which can reach
+		 * a staged buffer placed just above it. */
+		uart_puts_all("[mk] boot: staged copy to gz_stage\r\n");
+		mk_memcpy(gz_stage, kernel_override, kernel_override_size);
+		kernel_src = gz_stage;
+		kernel_src_size = kernel_override_size;
+	} else {
+		gz_size = mk_ext2_load_file(&s_ext2, s_entry.kernel,
+					    gz_stage, MK_GZIP_MAX_SIZE);
+		if (gz_size <= 0) {
+			uart_puts_all("[mk] boot: kernel load failed\r\n");
+			return;
+		}
+		kernel_src = gz_stage;
+		kernel_src_size = (uint32_t) gz_size;
+	}
+
+	uart_puts_all("[mk] boot: initrd=");
+	uart_puts_all(s_entry.initrd);
+	uart_puts_all("\r\n");
+	initrd_size = mk_ext2_load_file(&s_ext2, s_entry.initrd,
+					initrd_buf, MK_INITRD_MAX_SIZE);
+	if (initrd_size <= 0) {
+		uart_puts_all("[mk] boot: initramfs load failed\r\n");
+		return;
+	}
+
+	mk_boot_payload(fdt_ptr, kernel_src, kernel_src_size,
+			(uint32_t) initrd_size, s_entry.append, dry_run);
+}
+
+/* Read bytes from an arbitrary byte offset inside the recovery region. The
+ * region starts on a sector boundary, so each call lands on a sector. */
+static int mk_boot_android_read(uint8_t *dst, uint64_t lba, uint32_t bytes)
+{
+	uint8_t sec[512];
+
+	while (bytes >= 512U) {
+		if (!mk_stage0_storage_read_sector(lba, dst)) {
+			return 0;
+		}
+		dst += 512U;
+		lba++;
+		bytes -= 512U;
+	}
+	if (bytes != 0U) {
+		if (!mk_stage0_storage_read_sector(lba, sec)) {
+			return 0;
+		}
+		mk_memcpy(dst, sec, bytes);
+	}
+	return 1;
+}
+
+/* Boot an Android boot image (header v0) from the pseudo recovery region.
+ * Only the kernel and ramdisk payloads are used; the image's load addresses
+ * are Android conventions and the arm64 Image header's text_offset is what
+ * actually decides placement. */
+static int mk_boot_android_common(uint64_t fdt_ptr, uint64_t recovery_lba,
+				  uint64_t recovery_size, int dry_run)
+{
+	uint8_t hdr[2048];
+	uint8_t *gz_stage = (uint8_t *) (uintptr_t) MK_GZIP_STAGE_ADDR;
+	uint8_t *initrd_buf = (uint8_t *) (uintptr_t) MK_INITRD_ADDR;
+	uint32_t page_size;
+	uint32_t kernel_size;
+	uint32_t ramdisk_size;
+	uint64_t kernel_off;
+	uint64_t ramdisk_off;
+	char cmdline[513];
+	uint32_t i;
+
+	uart_puts_all("[mk] android: image lba=0x");
+	uart_puthex64_all(recovery_lba);
+	uart_puts_all(" size=0x");
+	uart_puthex64_all(recovery_size);
+	uart_puts_all("\r\n");
+
+	if (recovery_size < 2048ULL) {
+		uart_puts_all("[mk] android: region too small\r\n");
+		return 0;
+	}
+	if (!mk_boot_android_read(hdr, recovery_lba, 2048U)) {
+		uart_puts_all("[mk] android: header read failed\r\n");
+		return 0;
+	}
+	/* "ANDROID!" as two little-endian words. */
+	if (le32_read(hdr) != 0x52444E41U ||
+	    le32_read(hdr + 4U) != 0x2144494FU) {
+		uart_puts_all("[mk] android: no ANDROID! header\r\n");
+		return 0;
+	}
+
+	page_size    = le32_read(hdr + 36U);
+	kernel_size  = le32_read(hdr + 8U);
+	ramdisk_size = le32_read(hdr + 16U);
+
+	if (page_size < 2048U || page_size > 65536U ||
+	    (page_size & (page_size - 1U)) != 0U) {
+		uart_puts_all("[mk] android: bad page size\r\n");
+		return 0;
+	}
+	if (kernel_size == 0U || kernel_size > MK_GZIP_MAX_SIZE) {
+		uart_puts_all("[mk] android: kernel size out of range\r\n");
+		return 0;
+	}
+	if (ramdisk_size == 0U || ramdisk_size > MK_INITRD_MAX_SIZE) {
+		uart_puts_all("[mk] android: ramdisk size out of range\r\n");
+		return 0;
+	}
+
+	kernel_off  = (uint64_t) page_size;
+	ramdisk_off = (uint64_t) page_size +
+		      (uint64_t) align_up_u32(kernel_size, page_size);
+	if (ramdisk_off + (uint64_t) ramdisk_size > recovery_size) {
+		uart_puts_all("[mk] android: image larger than region\r\n");
+		return 0;
+	}
+
+	for (i = 0U; i < 512U && hdr[64U + i] != 0U; i++) {
+		cmdline[i] = (char) hdr[64U + i];
+	}
+	cmdline[i] = '\0';
+
+	uart_puts_all("[mk] android: kernel=0x");
+	uart_puthex64_all(kernel_size);
+	uart_puts_all(" ramdisk=0x");
+	uart_puthex64_all(ramdisk_size);
+	uart_puts_all(" cmdline=\"");
+	uart_puts_all(cmdline);
+	uart_puts_all("\"\r\n");
+
+	mk_ui_boot_status("Loading recovery kernel");
+	if (!mk_boot_android_read(gz_stage,
+				  recovery_lba + (kernel_off / 512ULL),
+				  kernel_size)) {
+		uart_puts_all("[mk] android: kernel read failed\r\n");
+		return 0;
+	}
+	mk_ui_boot_status("Loading recovery initramfs");
+	if (!mk_boot_android_read(initrd_buf,
+				  recovery_lba + (ramdisk_off / 512ULL),
+				  ramdisk_size)) {
+		uart_puts_all("[mk] android: ramdisk read failed\r\n");
+		return 0;
+	}
+
+	mk_boot_payload(fdt_ptr, gz_stage, kernel_size, ramdisk_size,
+			cmdline, dry_run);
+	return dry_run ? s_boot_dryrun_ok : 0;
+}
+
+int mk_boot_android(uint64_t fdt_ptr, uint64_t recovery_lba,
+		    uint64_t recovery_size)
+{
+	return mk_boot_android_common(fdt_ptr, recovery_lba, recovery_size, 0);
+}
+
+int mk_boot_android_dryrun(uint64_t fdt_ptr, uint64_t recovery_lba,
+			   uint64_t recovery_size)
+{
+	s_boot_dryrun_ok = 0;
+	(void)mk_boot_android_common(fdt_ptr, recovery_lba, recovery_size, 1);
+	return s_boot_dryrun_ok;
 }
 
 void mk_boot_linux(uint64_t fdt_ptr, uint64_t boot_lba)

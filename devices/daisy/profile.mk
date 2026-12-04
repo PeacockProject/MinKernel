@@ -30,3 +30,10 @@ USB_AUTO_EXIT := y
 # brought up. An unattended phone used to time out and leave the menu, which
 # also stops USB being serviced until the next physical reset.
 MENU_TIMEOUT_USB := 0xFFFFFFFF
+
+# Pseudo recovery partition. daisy is A/B with no recovery partition; ABL loads
+# the MinKernel boot image from the start of boot_a (64 MiB). Reserve the next
+# 32 MiB of boot_a for the PRP Android boot image. mk exposes this region to
+# fastboot as "recovery" and the RECOVERY menu entry boots it directly.
+RECOVERY_OFFSET := 0x00800000
+RECOVERY_SIZE := 0x02000000

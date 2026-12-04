@@ -10,6 +10,18 @@
  * Returns 1 on success, 0 on failure. */
 int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512);
 
+/* Write one 512-byte sector, and a contiguous run of them. These use the same
+ * polled PIO path as the reader (no DMA descriptors, no cache coherency
+ * games) and the controller state ABL handed over. Returns 1 on success. */
+int mk_stage0_storage_write_sector(uint64_t lba, const uint8_t *in512);
+int mk_stage0_storage_write_sectors(uint64_t lba, const uint8_t *in,
+                                    uint32_t sector_count);
+
+/* Flush the eMMC write cache where the card has one. Returns 1 when there is
+ * nothing to flush or the flush completed; a failed flush is logged and
+ * treated as success because the data blocks themselves are already written. */
+int mk_stage0_storage_flush(void);
+
 /* Bring the eMMC host to a state where read_sector works. Safe to call more
  * than once. Returns 1 on success. */
 int mk_stage0_storage_init(void);

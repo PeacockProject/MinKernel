@@ -794,10 +794,21 @@ void qcom_fb_putc(char c)
  * within 50 ms). Logging inside the event path blows every one of them, which
  * makes the host give up and reset, which looks like a driver bug. */
 static uint8_t g_fb_quiet;
+static uint8_t g_fb_console_mirror;
 
 void qcom_fb_set_quiet(int quiet)
 {
 	g_fb_quiet = (uint8_t)(quiet != 0);
+}
+
+void qcom_fb_set_console_mirror(int on)
+{
+	g_fb_console_mirror = (uint8_t)(on != 0);
+}
+
+int qcom_fb_console_mirror_enabled(void)
+{
+	return (g_fb_console_mirror != 0U) ? 1 : 0;
 }
 
 void qcom_fb_puts(const char *s)

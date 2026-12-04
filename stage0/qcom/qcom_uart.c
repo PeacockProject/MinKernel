@@ -390,7 +390,9 @@ void uart_puts_all(const char *s)
 		return;
 	}
 	mk_log_put(s);
-	qcom_fb_puts(s);
+	if (qcom_fb_console_mirror_enabled()) {
+		qcom_fb_puts(s);
+	}
 	if (!g_uart_ok) {
 		return;
 	}

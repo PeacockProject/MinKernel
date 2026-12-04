@@ -206,6 +206,110 @@ int mk_find_boot_partition(uint64_t *out_lba)
 	return 0;
 }
 
+/* Look up a partition in the real (top-level) GPT only. The pseudo recovery
+ * region is carved out of boot_a, so it needs the container's start and size,
+ * not the nested Peacock table. */
+int mk_find_top_partition(const char *label, uint64_t *out_lba,
+                          uint64_t *out_count)
+{
+	uint64_t entries_lba;
+	uint32_t n_entries;
+	uint32_t entry_size;
+	uint32_t i;
+
+	if (label == 0 || out_lba == 0 || out_count == 0) {
+		return 0;
+	}
+	if (!mk_stage0_storage_read_sector(GPT_HDR_LBA, g_sector)) {
+		return 0;
+	}
+	if (!mem_eq(g_sector, GPT_SIG, 8U)) {
+		return 0;
+	}
+
+	entries_lba = rd64(g_sector + 72);
+	n_entries   = rd32(g_sector + 80);
+	entry_size  = rd32(g_sector + 84);
+
+	if (entry_size == 0U || entry_size > 512U) {
+		return 0;
+	}
+	if (n_entries > MAX_ENTRIES) {
+		n_entries = MAX_ENTRIES;
+	}
+
+	for (i = 0U; i < n_entries; i++) {
+		uint32_t per_sector = 512U / entry_size;
+		uint64_t lba = entries_lba + (i / per_sector);
+		uint32_t off = (i % per_sector) * entry_size;
+		const uint8_t *e;
+		uint64_t first;
+		uint64_t last;
+
+		if (!mk_stage0_storage_read_sector(lba, g_entry_sector)) {
+			return 0;
+		}
+		e = g_entry_sector + off;
+		if (rd64(e) == 0ULL && rd64(e + 8) == 0ULL) {
+			continue;
+		}
+		if (!name_is(e + 56, label)) {
+			continue;
+		}
+
+		first = rd64(e + 32);
+		last  = rd64(e + 40);
+		if (last < first) {
+			return 0;
+		}
+		*out_lba = first;
+		*out_count = last - first + 1ULL;
+		return 1;
+	}
+	return 0;
+}
+
+int mk_recovery_region(uint64_t *out_lba, uint64_t *out_size)
+{
+#if defined(MK_DEVICE_RECOVERY_OFFSET) && defined(MK_DEVICE_RECOVERY_SIZE)
+	uint64_t boot_lba = 0ULL;
+	uint64_t boot_count = 0ULL;
+	uint64_t offset = (uint64_t)MK_DEVICE_RECOVERY_OFFSET;
+	uint64_t size = (uint64_t)MK_DEVICE_RECOVERY_SIZE;
+	uint64_t total;
+
+	if (out_lba == 0 || out_size == 0) {
+		return 0;
+	}
+	if (!mk_find_top_partition("boot_a", &boot_lba, &boot_count)) {
+		uart_puts_all("[mk] recovery: boot_a not found\r\n");
+		return 0;
+	}
+	if ((offset % 512ULL) != 0ULL || (size % 512ULL) != 0ULL) {
+		uart_puts_all("[mk] recovery: offset/size not sector aligned\r\n");
+		return 0;
+	}
+	if (boot_count > (UINT64_MAX / 512ULL)) {
+		return 0;
+	}
+	total = boot_count * 512ULL;
+	if (offset > total || size > (total - offset)) {
+		uart_puts_all("[mk] recovery: boot_a too small (bytes=0x");
+		uart_puthex64_all(total);
+		uart_puts_all(")\r\n");
+		return 0;
+	}
+
+	*out_lba = boot_lba + (offset / 512ULL);
+	*out_size = size;
+	return 1;
+#else
+	(void)out_lba;
+	(void)out_size;
+	return 0;
+#endif
+}
+
 /* Reset control. Addresses are per-SoC and live in qcom_soc.h.
  *
  * SM6125 (trinket.dtsi + drivers/power/reset/msm-poweroff.c):
@@ -522,6 +626,28 @@ static void wait_power_then_fastboot(void)
 		}
 		prev = pw;
 	}
+}
+
+/* Boot the PRP Android boot image from the pseudo recovery region. On any
+ * failure, park with the POWER-to-fastboot hint. Does not return on success. */
+static void boot_recovery(uint64_t fdt_ptr)
+{
+	uint64_t rec_lba = 0ULL;
+	uint64_t rec_size = 0ULL;
+
+	qcom_fb_clear(0x00000000U);
+	if (mk_recovery_region(&rec_lba, &rec_size)) {
+		uart_puts_all("[mk] recovery: booting PRP lba=0x");
+		uart_puthex64_all(rec_lba);
+		uart_puts_all(" size=0x");
+		uart_puthex64_all(rec_size);
+		uart_puts_all("\r\n");
+		mk_boot_android(fdt_ptr, rec_lba, rec_size);
+		uart_puts_all("[mk] recovery: boot failed\r\n");
+	} else {
+		uart_puts_all("[mk] recovery: no recovery image\r\n");
+	}
+	wait_power_then_fastboot();
 }
 
 void mk_stage0_main(uint64_t fdt_ptr);
@@ -869,6 +995,16 @@ void mk_stage0_main(uint64_t fdt_ptr)
 	uart_puts_all("[mk] MARK-E usb block exited\r\n");
 #endif
 
+#if defined(MK_DEVICE_HAS_FASTBOOT_USB)
+	/* The host can ask for recovery explicitly ("oem recovery" or
+	 * "fastboot reboot recovery") after flashing it. Honour that before
+	 * showing the menu, which would otherwise need a key press. */
+	if (qcom_usb_recovery_requested()) {
+		uart_puts_all("[mk] usb: recovery requested\r\n");
+		boot_recovery(fdt_ptr);
+	}
+#endif
+
 	/* Both halves exist now — framebuffer out, PMIC keys in — so the
 	 * bootloader can ask instead of guessing. The timeout is in polls rather
 	 * than seconds; see qcom_menu.c for why there is no real clock here.
@@ -896,9 +1032,7 @@ void mk_stage0_main(uint64_t fdt_ptr)
 #endif
 
 		if (act == MENU_RECOVERY) {
-			qcom_fb_clear(0x00000000U);
-			uart_puts_all("[mk] recovery selected (PRP not installed yet)\r\n");
-			wait_power_then_fastboot();
+			boot_recovery(fdt_ptr);
 		}
 		if (act == MENU_REBOOT) {
 			qcom_fb_clear(0x00000000U);
@@ -955,6 +1089,11 @@ void mk_stage0_fault(uint64_t esr, uint64_t far, uint64_t elr)
 
 	if (in_fault == 0U) {
 		in_fault = 1U;
+
+		/* Exceptions are the one thing that must reach the screen even
+		 * with the console mirror off (the mirror is off because each
+		 * line flushes the framebuffer and stalls USB). */
+		qcom_fb_set_console_mirror(1);
 
 		uart_puts_all("\r\n[mk] *** EXCEPTION ***\r\n[mk] ESR=0x");
 		uart_puthex64_all(esr);

@@ -1,4 +1,4 @@
-/* qcom_storage.c — read-only eMMC access on Qualcomm MSM SoCs, for stage0.
+/* qcom_storage.c — polled eMMC access on Qualcomm MSM SoCs, for stage0.
  *
  * The host controller address comes from qcom_soc.h:
  *
@@ -18,10 +18,13 @@
  * reimplementing the clock and regulator drivers too, and any mistake leaves
  * the card in a state the kernel's own driver then has to recover from.
  *
- * So this issues CMD17 (READ_SINGLE_BLOCK) against the controller in the state
- * ABL left it, using PIO rather than ADMA so there are no descriptor tables or
- * cache-coherency concerns. It is slower than DMA and that is fine: stage0
- * reads a few megabytes (a kernel + an initramfs), once, at boot.
+ * So this issues CMD17/CMD18-style reads and CMD24/CMD25 writes against the
+ * controller in the state ABL left it. Reads and single-sector writes use PIO.
+ * Multi-block writes use ADMA2 with auto CMD23, the same combination lk2nd
+ * uses on this controller: CMD25 in PIO mode never raises BUF_WRITE_READY
+ * here, while the DMA engine drives the data phase correctly. Stage0 runs
+ * with the D-cache off (entry.S), so descriptor tables and buffers are
+ * coherent without any cache maintenance.
  *
  * Everything here is polled — stage0 runs with interrupts off.
  */
@@ -34,6 +37,7 @@
 #define SDHC1_BASE      QCOM_SDHC1_BASE
 
 /* Standard SDHCI register offsets (SD Host Controller Spec 3.00). */
+#define SDHCI_ARG2              0x00    /* Argument 2 / SDMA address */
 #define SDHCI_ARGUMENT          0x08
 #define SDHCI_TRANSFER_MODE     0x0C
 #define SDHCI_COMMAND           0x0E
@@ -52,6 +56,7 @@
 #define SDHCI_TIMEOUT_CONTROL   0x2E
 #define SDHCI_SW_RESET          0x2F
 #define SDHCI_HOST_CONTROL2     0x3E
+#define SDHCI_ADMA_ADDRESS      0x58
 
 #if defined(MK_SOC_MSM8953)
 /* Legacy MCI / vendor register window ("core" in the DT). */
@@ -77,11 +82,13 @@
 /* PRESENT_STATE bits */
 #define STATE_CMD_INHIBIT       (1U << 0)
 #define STATE_DAT_INHIBIT       (1U << 1)
+#define STATE_BUF_WRITE_ENABLE  (1U << 10)
 #define STATE_BUF_READ_ENABLE   (1U << 11)
 
 /* INT_STATUS bits */
 #define INT_CMD_COMPLETE        (1U << 0)
 #define INT_XFER_COMPLETE       (1U << 1)
+#define INT_BUF_WRITE_READY     (1U << 4)
 #define INT_BUF_READ_READY      (1U << 5)
 #define INT_ERROR               (1U << 15)
 
@@ -94,6 +101,9 @@
 #define CMD_INDEX_CHECK         (1U << 4)
 #define CMD_DATA_PRESENT        (1U << 5)
 #define MMC_READ_SINGLE_BLOCK   17U
+#define MMC_WRITE_BLOCK         24U
+#define MMC_WRITE_MULTIPLE_BLOCK 25U
+#define MMC_STOP_TRANSMISSION   12U
 #define MMC_GO_IDLE_STATE       0U
 #define MMC_SEND_OP_COND        1U
 #define MMC_ALL_SEND_CID        2U
@@ -107,7 +117,38 @@
 #define MMC_OCR_BUSY            (1U << 31)
 
 /* TRANSFER_MODE bits */
+#define XFER_DMA_EN             (1U << 0)
 #define XFER_READ               (1U << 4)
+#define XFER_WRITE              0U
+#define XFER_BLOCK_COUNT_EN     (1U << 1)
+#define XFER_AUTO_CMD23         (1U << 3)
+#define XFER_MULTI              (1U << 5)
+
+/* HOST_CONTROL (0x28) DMA select: bits 4:3, 10b = ADMA2 32-bit. */
+#define HOST_CTRL_DMA_ADMA2_32  0x10U
+/* CAPABILITIES bit 19: ADMA2 support. */
+#define CAPS_ADMA2              (1U << 19)
+
+/* ADMA2 32-bit descriptor: 16-bit attribute, 16-bit length, 32-bit address.
+ * A length of zero means 65536 bytes, per the SD Host Controller spec. */
+struct adma2_desc {
+	uint16_t attr;
+	uint16_t len;
+	uint32_t addr;
+};
+
+#define ADMA_ATTR_VALID         (1U << 0)
+#define ADMA_ATTR_END           (1U << 1)
+#define ADMA_ATTR_DATA          (1U << 5)
+
+/* 2 MiB per CMD25: 32 descriptors of 64 KiB. Small enough to pet the
+ * watchdog between transfers, large enough that command overhead vanishes. */
+#define ADMA_DESC_MAX           32U
+#define ADMA_CHUNK_SECTORS      4096U
+
+static struct adma2_desc g_adma_desc[ADMA_DESC_MAX]
+	__attribute__((aligned(64)));
+static uint8_t g_adma_ok;
 
 /* Long enough for a slow card, short enough that a wedged controller does not
  * hang the boot forever. Pure spin — no timer is set up this early. */
@@ -498,7 +539,17 @@ static int sdhci_host_prepare(int full_reset)
 		mk_stage0_storage_reset_lines();
 	}
 
-	mmio_w8(SDHC1_BASE + SDHCI_HOST_CONTROL, 0x00U); /* 1-bit, default */
+	/* 1-bit default-speed bus, plus ADMA2 for multi-block writes when the
+	 * controller advertises it (MSM8953 does). The DMA select lives in
+	 * HOST_CONTROL bits 4:3 and is otherwise preserved by the reset. */
+	if ((mmio_r32(SDHC1_BASE + SDHCI_CAPABILITIES) & CAPS_ADMA2) != 0U) {
+		mmio_w8(SDHC1_BASE + SDHCI_HOST_CONTROL,
+		        HOST_CTRL_DMA_ADMA2_32);
+		g_adma_ok = 1U;
+	} else {
+		mmio_w8(SDHC1_BASE + SDHCI_HOST_CONTROL, 0x00U);
+		g_adma_ok = 0U;
+	}
 	mmio_w16(SDHC1_BASE + SDHCI_HOST_CONTROL2, 0x0000U);
 	mmio_w32(SDHC1_BASE + SDHCI_INT_ENABLE, 0xFFFFFFFFU);
 	mmio_w32(SDHC1_BASE + SDHCI_SIGNAL_ENABLE, 0U);
@@ -734,6 +785,252 @@ int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
 	(void)wait_int(INT_XFER_COMPLETE);
 	mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
 	return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Write path                                                          */
+/* ------------------------------------------------------------------ */
+
+/* Build an ADMA2 descriptor chain for one transfer. Every descriptor covers
+ * at most 64 KiB; a length of zero encodes 65536 bytes. The table is static
+ * and sized so ADMA_CHUNK_SECTORS always fits. */
+static void adma2_fill(const uint8_t *in, uint32_t bytes)
+{
+	uint32_t n = 0U;
+
+	while (bytes != 0U) {
+		uint32_t chunk = (bytes > 65536U) ? 65536U : bytes;
+
+		g_adma_desc[n].addr = (uint32_t)(unsigned long)in;
+		g_adma_desc[n].len = (chunk == 65536U) ? 0U : (uint16_t)chunk;
+		g_adma_desc[n].attr = ADMA_ATTR_VALID | ADMA_ATTR_DATA;
+		in += chunk;
+		bytes -= chunk;
+		n++;
+	}
+	g_adma_desc[n - 1U].attr |= ADMA_ATTR_END;
+}
+
+/* Multi-block write through ADMA2 with auto CMD23, following lk2nd's
+ * msm_shared/sdhci.c. PIO CMD25 is not usable here: BUF_WRITE_READY never
+ * asserts and the data phase stalls. CMD23 tells the card the block count up
+ * front, which is what the MSM8953 data engine expects for writes. */
+static int sdhci_write_adma(uint64_t lba, const uint8_t *in, uint32_t count)
+{
+	uint32_t i;
+	uint32_t st;
+	uint32_t arg;
+
+	if (count == 0U || count > 0xFFFFU || in == 0 || g_adma_ok == 0U) {
+		return 0;
+	}
+	if (mk_stage0_storage_init() == 0) {
+		return 0;
+	}
+
+	if (!wait_clear(SDHC1_BASE + SDHCI_PRESENT_STATE,
+	                STATE_CMD_INHIBIT | STATE_DAT_INHIBIT)) {
+		uart_puts_all("[mk] emmc: adma write busy\r\n");
+		return 0;
+	}
+	mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+
+	adma2_fill(in, count * 512U);
+
+	arg = g_block_addressed ? (uint32_t)lba : (uint32_t)(lba * 512ULL);
+
+	mmio_w8(SDHC1_BASE + SDHCI_TIMEOUT_CONTROL, 0x0FU);
+	mmio_w16(SDHC1_BASE + SDHCI_BLOCK_SIZE, 512U);
+	mmio_w16(SDHC1_BASE + SDHCI_BLOCK_COUNT, (uint16_t)count);
+	mmio_w32(SDHC1_BASE + SDHCI_ARGUMENT, arg);
+	/* Auto CMD23 takes its argument from Argument 2. */
+	mmio_w32(SDHC1_BASE + SDHCI_ARG2, count);
+	mmio_w32(SDHC1_BASE + SDHCI_ADMA_ADDRESS,
+	         (uint32_t)(unsigned long)&g_adma_desc[0]);
+	mmio_w16(SDHC1_BASE + SDHCI_TRANSFER_MODE,
+	         (uint16_t)(XFER_DMA_EN | XFER_WRITE | XFER_BLOCK_COUNT_EN |
+	                    XFER_MULTI | XFER_AUTO_CMD23));
+	mmio_w16(SDHC1_BASE + SDHCI_COMMAND,
+	         (uint16_t)((MMC_WRITE_MULTIPLE_BLOCK << 8) |
+	                    CMD_RESP_LEN_48 | CMD_CRC_CHECK |
+	                    CMD_INDEX_CHECK | CMD_DATA_PRESENT));
+
+	/* The completion bit belongs to CMD25; CMD23 is issued by the
+	 * controller beforehand. */
+	if (!wait_int(INT_CMD_COMPLETE)) {
+		uart_puts_all("[mk] emmc: adma cmd failed int=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS));
+		uart_puts_all(" pstate=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_PRESENT_STATE));
+		uart_puts_all("\r\n");
+		mk_stage0_storage_reset_lines();
+		return 0;
+	}
+
+	/* Transfer Complete outranks a simultaneous Data Timeout in the
+	 * SDHCI error rules, so test it first. */
+	st = 0U;
+	for (i = 0U; i < POLL_LIMIT; i++) {
+		st = mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS);
+		if ((st & INT_XFER_COMPLETE) != 0U) {
+			break;
+		}
+		if ((st & INT_ERROR) != 0U) {
+			break;
+		}
+	}
+	if ((st & INT_XFER_COMPLETE) == 0U) {
+		uart_puts_all("[mk] emmc: adma xfer failed int=");
+		uart_puthex64_all(st);
+		uart_puts_all(" pstate=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_PRESENT_STATE));
+		uart_puts_all(" r1=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_RESPONSE));
+		uart_puts_all("\r\n");
+		mk_stage0_storage_reset_lines();
+		return 0;
+	}
+
+	mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+	return 1;
+}
+
+/* Single-sector write through the PIO buffer. CMD24 is the one write path
+ * that behaves on this controller without ADMA; it is used for the tail of an
+ * image whose length is not a whole number of ADMA chunks. */
+static int sdhci_write_single(uint64_t lba, const uint8_t *in)
+{
+	uint32_t w;
+	uint32_t arg;
+
+	if (in == 0) {
+		return 0;
+	}
+	if (mk_stage0_storage_init() == 0) {
+		return 0;
+	}
+
+	if (!wait_clear(SDHC1_BASE + SDHCI_PRESENT_STATE,
+	                STATE_CMD_INHIBIT | STATE_DAT_INHIBIT)) {
+		uart_puts_all("[mk] emmc: write busy\r\n");
+		return 0;
+	}
+	mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+
+	arg = g_block_addressed ? (uint32_t)lba : (uint32_t)(lba * 512ULL);
+
+	mmio_w8(SDHC1_BASE + SDHCI_TIMEOUT_CONTROL, 0x0FU);
+	mmio_w16(SDHC1_BASE + SDHCI_BLOCK_SIZE, 512U);
+	mmio_w16(SDHC1_BASE + SDHCI_BLOCK_COUNT, 1U);
+	mmio_w32(SDHC1_BASE + SDHCI_ARGUMENT, arg);
+	mmio_w16(SDHC1_BASE + SDHCI_TRANSFER_MODE, XFER_WRITE);
+	mmio_w16(SDHC1_BASE + SDHCI_COMMAND,
+	         (uint16_t)((MMC_WRITE_BLOCK << 8) |
+	                    CMD_RESP_LEN_48 | CMD_CRC_CHECK |
+	                    CMD_INDEX_CHECK | CMD_DATA_PRESENT));
+
+	if (!wait_int(INT_CMD_COMPLETE)) {
+		uart_puts_all("[mk] emmc: write cmd failed int=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS));
+		uart_puts_all(" pstate=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_PRESENT_STATE));
+		uart_puts_all("\r\n");
+		mk_stage0_storage_reset_lines();
+		return 0;
+	}
+	if (!wait_int(INT_BUF_WRITE_READY)) {
+		uart_puts_all("[mk] emmc: write buf timeout int=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS));
+		uart_puts_all(" pstate=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_PRESENT_STATE));
+		uart_puts_all("\r\n");
+		mk_stage0_storage_reset_lines();
+		return 0;
+	}
+	for (w = 0U; w < 128U; w++) {
+		uint32_t v = (uint32_t)in[0] |
+		             ((uint32_t)in[1] << 8) |
+		             ((uint32_t)in[2] << 16) |
+		             ((uint32_t)in[3] << 24);
+		mmio_w32(SDHC1_BASE + SDHCI_BUFFER, v);
+		in += 4;
+	}
+
+	if (!wait_int(INT_XFER_COMPLETE)) {
+		uart_puts_all("[mk] emmc: write xfer failed int=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS));
+		uart_puts_all("\r\n");
+		mk_stage0_storage_reset_lines();
+		return 0;
+	}
+
+	mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+	return 1;
+}
+
+int mk_stage0_storage_write_sector(uint64_t lba, const uint8_t *in512)
+{
+	if (in512 == 0) {
+		return 0;
+	}
+	return sdhci_write_single(lba, in512);
+}
+
+int mk_stage0_storage_write_sectors(uint64_t lba, const uint8_t *in,
+                                    uint32_t sector_count)
+{
+	if (in == 0 || sector_count == 0U) {
+		return 0;
+	}
+
+	/* Chunk so the block count fits 16 bits and the watchdog gets petted
+	 * between transfers. ADMA2 carries everything above one sector; if the
+	 * controller does not advertise ADMA2, fall back to CMD24 per sector
+	 * (slow, but it is the only path that works without DMA). */
+	while (sector_count != 0U) {
+		uint32_t todo = (sector_count > ADMA_CHUNK_SECTORS)
+		                    ? ADMA_CHUNK_SECTORS : sector_count;
+
+		if (todo > 1U && g_adma_ok != 0U) {
+			if (!sdhci_write_adma(lba, in, todo)) {
+				return 0;
+			}
+		} else {
+			uint32_t n;
+
+			for (n = 0U; n < todo; n++) {
+				if (!sdhci_write_single(lba + n,
+				                        in + (uint64_t)n * 512U)) {
+					return 0;
+				}
+			}
+		}
+		lba += (uint64_t)todo;
+		in += (uint64_t)todo * 512U;
+		sector_count -= todo;
+		pet_wdt();
+	}
+	return 1;
+}
+
+int mk_stage0_storage_flush(void)
+{
+#if defined(MK_SOC_MSM8953)
+	/* EXT_CSD FLUSH_CACHE (index 32). The switch helper already waits for
+	 * READY_FOR_DATA, which is the only completion signal the card gives. */
+	if (mk_stage0_storage_init() == 0) {
+		return 0;
+	}
+	if (!sdhci_switch(32U, 1U)) {
+		uart_puts_all("[mk] emmc: cache flush failed (continuing)\r\n");
+	}
+	return 1;
+#else
+	/* The SM6125 path leaves the card exactly as ABL configured it, so
+	 * there is no known-good RCA for the switch's CMD13 poll. The write
+	 * itself has already completed; skip the optional cache flush. */
+	return 1;
+#endif
 }
 
 /* Send CMD13 (SEND_STATUS) for a candidate RCA and print the card's reply.

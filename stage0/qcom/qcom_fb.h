@@ -56,6 +56,13 @@ void qcom_fb_flush(void);
  * transfer: each string flushes the whole framebuffer out of cache. */
 void qcom_fb_set_quiet(int quiet);
 
+/* Debug switch for the UART→framebuffer mirror. OFF by default: every line
+ * flushes the entire 10 MB framebuffer, which is tens of milliseconds and
+ * stalls fastboot transfers. The exception handler turns it on explicitly so
+ * crash output still reaches the screen. */
+void qcom_fb_set_console_mirror(int on);
+int qcom_fb_console_mirror_enabled(void);
+
 /* Filled rectangle, for drawing the menu card and its row highlights. */
 void qcom_fb_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                        uint32_t rgb);

@@ -860,8 +860,14 @@ uint32_t mk_fdt_build_prop(uint8_t *buf, uint32_t nameoff,
 }
 
 /*
- * Find the struct-section byte offset of the FDT_END_NODE that closes
- * /chosen (depth 1). We insert new properties just before this offset.
+ * Find the struct-section byte offset where new /chosen properties belong:
+ * after its last property and before its first subnode (or before the
+ * FDT_END_NODE that closes /chosen when it has no subnodes).
+ *
+ * Properties must precede subnodes: libfdt's property lookup stops at the
+ * first non-PROP token, so a bootargs property inserted after a subnode
+ * (e.g. ABL's simple-framebuffer) is invisible to the kernel and /proc/cmdline
+ * comes up empty.
  * Returns 0 on failure.
  */
 uint32_t mk_fdt_chosen_end_off(const uint8_t *fdt)
@@ -882,6 +888,11 @@ uint32_t mk_fdt_chosen_end_off(const uint8_t *fdt)
 			const char *nm = (const char *) p;
 
 			depth++;
+
+			if (in_chose && depth == 2) {
+				/* First subnode of /chosen: insert before it. */
+				return (uint32_t) ((p - 4U) - (fdt + off_struct));
+			}
 
 			if (depth == 1) {
 				/* Check if node name is "chosen". */

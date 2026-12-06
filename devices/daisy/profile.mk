@@ -26,10 +26,10 @@ HAS_FASTBOOT_USB := y
 # waiting for a Power press.
 USB_AUTO_EXIT := y
 
-# Do not auto-boot PeacockOS from the menu while the payload is still being
-# brought up. An unattended phone used to time out and leave the menu, which
-# also stops USB being serviced until the next physical reset.
-MENU_TIMEOUT_USB := 0xFFFFFFFF
+# Auto-boot PeacockOS from the menu after the standard 36-tick countdown, so
+# an unattended phone still comes up. A key press or live fastboot traffic
+# cancels the countdown (see the menu loop in stage0/qcom/qcom_menu.c).
+MENU_TIMEOUT_USB := 36
 
 # Pseudo recovery partition. daisy is A/B with no recovery partition; ABL loads
 # the MinKernel boot image from the start of boot_a (64 MiB). Reserve the next

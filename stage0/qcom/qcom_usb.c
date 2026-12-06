@@ -1517,6 +1517,35 @@ static int cmd_is(const uint8_t *buf, uint32_t len, const char *pfx)
 	return 1;
 }
 
+/* Copy a single path argument after a command. Leading spaces/tabs are
+ * skipped; the path ends at whitespace or the end of the packet. Returns the
+ * copied length, or 0 when the argument is missing or too long for dst. */
+static uint32_t cmd_copy_path(char *dst, uint32_t dst_size,
+			      const uint8_t *buf, uint32_t len, uint32_t off)
+{
+	uint32_t n = 0U;
+
+	while (off < len && (buf[off] == ' ' || buf[off] == '\t')) {
+		off++;
+	}
+	while (off < len) {
+		uint8_t c = buf[off];
+
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+		    c == '\0') {
+			break;
+		}
+		if (n + 1U >= dst_size) {
+			dst[0] = '\0';
+			return 0U;
+		}
+		dst[n++] = (char) c;
+		off++;
+	}
+	dst[n] = '\0';
+	return n;
+}
+
 /* A fastboot response is exactly "TAG" + payload, with NO length prefix.
  * android-tools fastboot reads a packet into a 256-byte buffer and takes
  * everything after the 4-byte tag as the value (HandleResponse():
@@ -1611,6 +1640,7 @@ static void fb_log_dump(void)
  * not fire out from under an active fastboot session. */
 static uint32_t g_cmd_count;
 static volatile uint8_t g_boot_request;
+static char g_boot_kernel_path[256];
 
 uint32_t qcom_usb_cmd_count(void);
 
@@ -1627,6 +1657,13 @@ int qcom_usb_bulk_ready(void)
 int qcom_usb_boot_requested(void)
 {
 	return (g_boot_request != 0U) ? 1 : 0;
+}
+
+/* Optional kernel file selected by "oem boot /path". NULL/empty means use the
+ * kernel named in extlinux.conf. */
+const char *qcom_usb_boot_kernel_path(void)
+{
+	return (g_boot_kernel_path[0] != '\0') ? g_boot_kernel_path : 0;
 }
 
 int qcom_usb_recovery_requested(void)
@@ -2296,20 +2333,71 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 		fb_reply("OKAY", "see oem log");
 	} else if (cmd_is(buf, len, "oem bootdry")) {
 		/* Load everything and stop at the jump point. USB stays alive,
-		 * so the whole loader log can be read back with "oem log". */
+		 * so the whole loader log can be read back with "oem log".
+		 * "oem bootdry /zImage.lz4" tests an alternate kernel file
+		 * without touching the extlinux entry. */
 		uint64_t lba = 0ULL;
+		char path[256];
+		uint32_t arg = 11U; /* strlen("oem bootdry") */
+		int have_path = 0;
+		int path_error = 0;
+		int ready = 0;
 
-		fb_reply("OKAY", "loading; read oem log");
-		if (!mk_find_boot_partition(&lba)) {
-			uart_puts_all("[mk] bootdry: peacock_boot not found\r\n");
-		} else if (mk_boot_linux_dryrun(mk_stage0_fdt_ptr(), lba)) {
-			uart_puts_all("[mk] bootdry: OK\r\n");
+		while (arg < len && (buf[arg] == ' ' || buf[arg] == '\t')) {
+			arg++;
+		}
+		if (arg < len) {
+			have_path = 1;
+			if (cmd_copy_path(path, (uint32_t) sizeof(path),
+					  buf, len, arg) == 0U) {
+				path_error = 1;
+			}
+		}
+		if (path_error) {
+			fb_reply("FAIL", "bad kernel path");
 		} else {
-			uart_puts_all("[mk] bootdry: FAILED\r\n");
+			fb_reply("OKAY", "loading; read oem log");
+			if (!mk_find_boot_partition(&lba)) {
+				uart_puts_all("[mk] bootdry: peacock_boot not found\r\n");
+			} else {
+				if (have_path) {
+					uart_puts_all("[mk] bootdry: kernel override=");
+					uart_puts_all(path);
+					uart_puts_all("\r\n");
+					ready = mk_boot_linux_file_dryrun(
+						mk_stage0_fdt_ptr(), lba, path);
+				} else {
+					ready = mk_boot_linux_dryrun(
+						mk_stage0_fdt_ptr(), lba);
+				}
+				if (ready) {
+					uart_puts_all("[mk] bootdry: OK\r\n");
+				} else {
+					uart_puts_all("[mk] bootdry: FAILED\r\n");
+				}
+			}
+		}
+	} else if (len > 8U && cmd_is(buf, len, "oem boot") &&
+		   (buf[8] == ' ' || buf[8] == '\t')) {
+		/* Boot a specific kernel file from peacock_boot, keeping the
+		 * extlinux initrd/cmdline/FDT. Used to prove a new kernel
+		 * format before making it the installed /zImage. */
+		if (cmd_copy_path(g_boot_kernel_path,
+				  (uint32_t) sizeof(g_boot_kernel_path),
+				  buf, len, 8U) == 0U) {
+			fb_reply("FAIL", "bad kernel path");
+		} else {
+			uart_puts_all("[mk] usb: boot kernel override=");
+			uart_puts_all(g_boot_kernel_path);
+			uart_puts_all("\r\n");
+			fb_reply("OKAY", "");
+			g_boot_request = 1U;
 		}
 	} else if (len == 8U && cmd_is(buf, len, "oem boot")) {
 		/* Test hook: leave fastboot and boot the staged extlinux entry
-		 * immediately, without a key press at the menu. */
+		 * immediately, without a key press at the menu. Clear any kernel
+		 * override left by an earlier test. */
+		g_boot_kernel_path[0] = '\0';
 		fb_reply("OKAY", "");
 		g_boot_request = 1U;
 	} else if (cmd_is(buf, len, "oem recoverydry")) {

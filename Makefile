@@ -118,6 +118,7 @@ STAGE0_OBJS := \
 	$(STAGE0_OUT_DIR)/mk_ext2.o \
 	$(STAGE0_OUT_DIR)/mk_fdt.o \
 	$(STAGE0_OUT_DIR)/mk_zlib_gzip.o \
+	$(STAGE0_OUT_DIR)/mk_lz4.o \
 	$(STAGE0_OUT_DIR)/qcom_storage.o \
 	$(STAGE0_OUT_DIR)/$(QCOM_UART_OBJ) \
 	$(STAGE0_OUT_DIR)/qcom_fb.o \
@@ -422,6 +423,28 @@ $(STAGE0_OUT_DIR)/%.o: stage0/common/%.c | $(STAGE0_OUT_DIR)
 # object behind until someone thought to run make clean.
 $(STAGE0_OUT_DIR)/mk_menu.o: stage0/common/mk_menu.h stage0/common/peacock_logo_asset.h
 $(STAGE0_OUT_DIR)/qcom_compat.o: $(STAGE0_DIR)/qcom_font.h $(STAGE0_DIR)/mk_common.h
+
+# Inflate is the single hottest loop in the boot path and the one place where
+# -O3 pays for its extra code: inffast's copy loops benefit from the extra
+# unrolling, and the image has megabytes of headroom. Keep the rest at -O2.
+QCOM_ZLIB_CFLAGS := $(QCOM_CFLAGS) -O3
+$(STAGE0_OUT_DIR)/inflate.o: $(STAGE0_DIR)/inflate.c | $(STAGE0_OUT_DIR)
+	$(CLANG) $(QCOM_ZLIB_CFLAGS) -c $< -o $@
+$(STAGE0_OUT_DIR)/inffast.o: $(STAGE0_DIR)/inffast.c | $(STAGE0_OUT_DIR)
+	$(CLANG) $(QCOM_ZLIB_CFLAGS) -c $< -o $@
+$(STAGE0_OUT_DIR)/inftrees.o: $(STAGE0_DIR)/inftrees.c | $(STAGE0_OUT_DIR)
+	$(CLANG) $(QCOM_ZLIB_CFLAGS) -c $< -o $@
+$(STAGE0_OUT_DIR)/adler32.o: $(STAGE0_DIR)/adler32.c | $(STAGE0_OUT_DIR)
+	$(CLANG) $(QCOM_ZLIB_CFLAGS) -c $< -o $@
+$(STAGE0_OUT_DIR)/zutil.o: $(STAGE0_DIR)/zutil.c | $(STAGE0_OUT_DIR)
+	$(CLANG) $(QCOM_ZLIB_CFLAGS) -c $< -o $@
+$(STAGE0_OUT_DIR)/mk_zlib_gzip.o: $(STAGE0_DIR)/mk_zlib_gzip.c | $(STAGE0_OUT_DIR)
+	$(CLANG) $(QCOM_ZLIB_CFLAGS) -c $< -o $@
+
+# LZ4 decode is the other hot loop. It is a handful of 64-bit copy loops, so
+# -O3 is cheap here and keeps the match/literal paths tight.
+$(STAGE0_OUT_DIR)/mk_lz4.o: $(STAGE0_DIR)/mk_lz4.c $(STAGE0_DIR)/mk_lz4.h | $(STAGE0_OUT_DIR)
+	$(CLANG) $(QCOM_CFLAGS) -O3 -c $< -o $@
 
 # The loader reads a 32-bit appended-DTB offset from the arm64 Image header at
 # 0x2C. Leave the bare Image untouched and make a trailer copy.

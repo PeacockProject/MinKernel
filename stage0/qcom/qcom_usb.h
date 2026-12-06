@@ -58,6 +58,10 @@ int qcom_usb_bulk_ready(void);
  * boot, so the caller should skip the menu and go straight to handoff. */
 int qcom_usb_boot_requested(void);
 
+/* Optional kernel file selected by "oem boot /path", or NULL to use the
+ * kernel named in extlinux.conf. */
+const char *qcom_usb_boot_kernel_path(void);
+
 /* "oem recovery" / "reboot recovery" set this: the host asked for an immediate
  * boot of the PRP recovery image in the pseudo recovery region. */
 int qcom_usb_recovery_requested(void);

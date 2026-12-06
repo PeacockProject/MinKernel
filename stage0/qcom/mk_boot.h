@@ -10,10 +10,17 @@
  * Does not return on success. Returns on failure.
  */
 void mk_boot_linux(uint64_t fdt_ptr, uint64_t boot_lba);
+/* Boot an alternate kernel file from peacock_boot, using extlinux.conf for
+ * initrd/cmdline/FDT. Intended for testing a new kernel format without
+ * editing the installed extlinux entry. */
+void mk_boot_linux_file(uint64_t fdt_ptr, uint64_t boot_lba,
+			const char *kernel_path);
 
 /* Load kernel/initrd/FDT but stop before the jump. Returns 1 when everything
  * was ready. Keeps USB alive; used to diagnose a chainload that resets. */
 int mk_boot_linux_dryrun(uint64_t fdt_ptr, uint64_t boot_lba);
+int mk_boot_linux_file_dryrun(uint64_t fdt_ptr, uint64_t boot_lba,
+			      const char *kernel_path);
 void mk_boot_linux_override_kernel(uint64_t fdt_ptr, uint64_t boot_lba,
 				   const uint8_t *kernel_buf,
 				   uint32_t kernel_size);

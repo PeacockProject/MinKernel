@@ -16,6 +16,7 @@
 #include "qcom_compat.h"
 #include "qcom_storage.h"
 #include "qcom_soc.h"
+#include "mk_lz4.h"
 #include "mk_zlib_gzip.h"
 
 /* The UART MK's console drives, and that must be quiesced before the kernel
@@ -1454,7 +1455,7 @@ static void mk_boot_payload(uint64_t fdt_ptr,
 	mk_boot_mark(0x140U);
 	mk_boot_mark_detail(kernel_src_size);
 
-	uart_puts_all("[mk] boot: kernel gz_size=0x");
+	uart_puts_all("[mk] boot: kernel size=0x");
 	uart_puthex64_all((uint64_t) kernel_src_size);
 	uart_puts_all("\r\n");
 	uart_puts_all("[mk] boot: kernel_base=0x");
@@ -1493,7 +1494,28 @@ static void mk_boot_payload(uint64_t fdt_ptr,
 	/* Decompress into kernel_base. */
 	mk_ui_boot_status("Decompressing kernel");
 	uart_puts_all("[mk] boot: decompress start\r\n");
-	if (mk_zlib_is_gzip_package(kernel_src, kernel_src_size)) {
+	if (mk_lz4_is_legacy(kernel_src, kernel_src_size)) {
+		uint32_t l_consumed = 0U;
+		uint32_t l_out = 0U;
+		int l_rc;
+
+		uart_puts_all("[mk] boot: kernel format=lz4 legacy\r\n");
+		l_rc = mk_lz4_decompress_legacy(kernel_src, kernel_src_size,
+						kernel_base, MK_KERNEL_MAX_SIZE,
+						&l_consumed, &l_out);
+		uart_puts_all("[mk] boot: lz4 rc=0x");
+		uart_puthex64_all((uint64_t) (uint32_t) l_rc);
+		uart_puts_all(" consumed=0x");
+		uart_puthex64_all((uint64_t) l_consumed);
+		uart_puts_all(" out=0x");
+		uart_puthex64_all((uint64_t) l_out);
+		uart_puts_all("\r\n");
+		if (l_rc != 0 || l_out == 0U) {
+			uart_puts_all("[mk] boot: lz4 decode failed\r\n");
+			return;
+		}
+		decomp_size = (int) l_out;
+	} else if (mk_zlib_is_gzip_package(kernel_src, kernel_src_size)) {
 		int z_rc;
 		uint32_t z_consumed = 0U;
 		uint32_t z_out = 0U;
@@ -1683,11 +1705,13 @@ static void mk_boot_payload(uint64_t fdt_ptr,
 static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 				 const uint8_t *kernel_override,
 				 uint32_t kernel_override_size,
+				 const char *kernel_path,
 				 int dry_run)
 {
 	uint8_t *gz_stage = (uint8_t *) (uintptr_t) MK_GZIP_STAGE_ADDR;
 	uint8_t *initrd_buf = (uint8_t *) (uintptr_t) MK_INITRD_ADDR;
 	const uint8_t *kernel_src;
+	const char *kernel_name;
 	uint32_t kernel_src_size;
 	int gz_size;
 	int initrd_size;
@@ -1717,11 +1741,14 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 	}
 	mk_boot_mark(0x130U);
 
+	kernel_name = (kernel_path != 0 && kernel_path[0] != '\0') ?
+		      kernel_path : s_entry.kernel;
+
 	uart_puts_all("[mk] boot: kernel=");
 	if (kernel_override != 0U) {
 		uart_puts_all("(staged override)");
 	} else {
-		uart_puts_all(s_entry.kernel);
+		uart_puts_all(kernel_name);
 	}
 	uart_puts_all("\r\n");
 
@@ -1743,7 +1770,7 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 		kernel_src = gz_stage;
 		kernel_src_size = kernel_override_size;
 	} else {
-		gz_size = mk_ext2_load_file(&s_ext2, s_entry.kernel,
+		gz_size = mk_ext2_load_file(&s_ext2, kernel_name,
 					    gz_stage, MK_GZIP_MAX_SIZE);
 		if (gz_size <= 0) {
 			uart_puts_all("[mk] boot: kernel load failed\r\n");
@@ -1904,7 +1931,16 @@ int mk_boot_android_dryrun(uint64_t fdt_ptr, uint64_t recovery_lba,
 
 void mk_boot_linux(uint64_t fdt_ptr, uint64_t boot_lba)
 {
-	mk_boot_linux_common(fdt_ptr, boot_lba, 0, 0U, 0);
+	mk_boot_linux_common(fdt_ptr, boot_lba, 0, 0U, 0, 0);
+}
+
+/* Boot a specific kernel file from peacock_boot while taking the initramfs,
+ * cmdline and FDT from extlinux.conf. This is the safe LZ4 test hook: the
+ * configured /zImage stays untouched until the new format is proven. */
+void mk_boot_linux_file(uint64_t fdt_ptr, uint64_t boot_lba,
+			const char *kernel_path)
+{
+	mk_boot_linux_common(fdt_ptr, boot_lba, 0, 0U, kernel_path, 0);
 }
 
 /* Same load path, but stop before the jump so USB stays alive and the log
@@ -1912,7 +1948,15 @@ void mk_boot_linux(uint64_t fdt_ptr, uint64_t boot_lba)
 int mk_boot_linux_dryrun(uint64_t fdt_ptr, uint64_t boot_lba)
 {
 	s_boot_dryrun_ok = 0;
-	mk_boot_linux_common(fdt_ptr, boot_lba, 0, 0U, 1);
+	mk_boot_linux_common(fdt_ptr, boot_lba, 0, 0U, 0, 1);
+	return s_boot_dryrun_ok;
+}
+
+int mk_boot_linux_file_dryrun(uint64_t fdt_ptr, uint64_t boot_lba,
+			      const char *kernel_path)
+{
+	s_boot_dryrun_ok = 0;
+	mk_boot_linux_common(fdt_ptr, boot_lba, 0, 0U, kernel_path, 1);
 	return s_boot_dryrun_ok;
 }
 
@@ -1945,5 +1989,6 @@ void mk_boot_linux_override_kernel(uint64_t fdt_ptr, uint64_t boot_lba,
 				   const uint8_t *kernel_buf,
 				   uint32_t kernel_size)
 {
-	mk_boot_linux_common(fdt_ptr, boot_lba, kernel_buf, kernel_size, 0);
+	mk_boot_linux_common(fdt_ptr, boot_lba, kernel_buf, kernel_size,
+			     0, 0);
 }

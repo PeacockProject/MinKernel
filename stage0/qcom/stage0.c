@@ -1066,7 +1066,19 @@ void mk_stage0_main(uint64_t fdt_ptr)
 	 * caller (entry.S) parks — a wedged phone is recoverable with fastboot,
 	 * a half-booted one is not. */
 	mk_ui_boot_status("BOOTING PEACOCKOS");
+#if defined(MK_DEVICE_HAS_FASTBOOT_USB)
+	{
+		const char *override_path = qcom_usb_boot_kernel_path();
+
+		if (override_path != 0) {
+			mk_boot_linux_file(fdt_ptr, boot_lba, override_path);
+		} else {
+			mk_boot_linux(fdt_ptr, boot_lba);
+		}
+	}
+#else
 	mk_boot_linux(fdt_ptr, boot_lba);
+#endif
 	uart_puts_all("[mk] handoff returned — boot failed\r\n");
 }
 

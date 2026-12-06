@@ -184,11 +184,46 @@ void mk_menu_fill_rect(const mk_menu_surface_t *s, uint32_t x, uint32_t y,
 		y_end = s->height;
 	}
 
-	for (iy = y; iy < y_end; iy++) {
-		volatile uint8_t *line =
-			s->fb + ((uint64_t)iy * s->stride);
-		for (ix = x; ix < x_end; ix++) {
-			mk_menu_put_px(s, line, ix, argb);
+	/* Hoist the bpp branch out of the pixel loop. The menu card is made of
+	 * large flat rectangles and the framebuffer is uncached, so a branch per
+	 * pixel is a measurable part of a full repaint. */
+	if (s->bpp == 3U) {
+		uint8_t r = (uint8_t)(argb & 0xFFU);
+		uint8_t g = (uint8_t)((argb >> 8) & 0xFFU);
+		uint8_t b = (uint8_t)((argb >> 16) & 0xFFU);
+
+		for (iy = y; iy < y_end; iy++) {
+			volatile uint8_t *p =
+				s->fb + ((uint64_t)iy * s->stride) +
+				((uint64_t)x * 3U);
+			for (ix = x; ix < x_end; ix++) {
+				p[0] = r;
+				p[1] = g;
+				p[2] = b;
+				p += 3;
+			}
+		}
+	} else if (s->bpp == 2U) {
+		uint32_t r = (argb >> 16) & 0xFFU;
+		uint32_t g = (argb >> 8) & 0xFFU;
+		uint32_t b = argb & 0xFFU;
+		uint16_t v = (uint16_t)(((r & 0xF8U) << 8) |
+		                        ((g & 0xFCU) << 3) | (b >> 3));
+
+		for (iy = y; iy < y_end; iy++) {
+			volatile uint16_t *p = (volatile uint16_t *)
+				(s->fb + ((uint64_t)iy * s->stride));
+			for (ix = x; ix < x_end; ix++) {
+				p[ix] = v;
+			}
+		}
+	} else {
+		for (iy = y; iy < y_end; iy++) {
+			volatile uint32_t *p = (volatile uint32_t *)
+				(s->fb + ((uint64_t)iy * s->stride));
+			for (ix = x; ix < x_end; ix++) {
+				p[ix] = argb;
+			}
 		}
 	}
 }
@@ -297,28 +332,41 @@ static void mk_menu_draw_label(const mk_menu_surface_t *s)
 
 void mk_menu_draw_background(const mk_menu_surface_t *s)
 {
+	if (s == 0 || s->fb == 0 || s->width == 0U || s->height == 0U) {
+		return;
+	}
+
+	mk_menu_fill_rect(s, 0U, 0U, s->width, s->height, 0xff000000U);
+	mk_menu_draw_background_precleared(s);
+}
+
+void mk_menu_draw_background_precleared(const mk_menu_surface_t *s)
+{
 	uint32_t dst_w;
 	uint32_t dst_h;
 	uint32_t logo_x;
 	uint32_t logo_y;
 	uint32_t x;
 	uint32_t y;
+	uint32_t xstep;
+	uint32_t ystep;
+	uint32_t yacc;
 
 	if (s == 0 || s->fb == 0 || s->width == 0U || s->height == 0U) {
 		return;
 	}
 
-	mk_menu_fill_rect(s, 0U, 0U, s->width, s->height, 0xff000000U);
 	mk_menu_draw_label(s);
 
-	/* Scale to the panel rather than blitting 1:1. The asset is 720x1290,
+	/* Scale to the panel rather than blitting 1:1. The asset is 720 wide,
 	 * drawn for a 720-wide phone; on a 1080-wide one a 1:1 copy leaves a
 	 * postage stamp in the middle. Fit to width, then clamp if that would
 	 * overflow the height, and keep the aspect ratio either way.
 	 *
-	 * Nearest-neighbour with a fixed-point source step: no filtering, but the
-	 * logo is flat-shaded from a 105-colour palette so there is nothing for a
-	 * filter to do, and this stays integer-only in a freestanding build. */
+	 * The logo is a one-bit white mask on a black field, so only lit pixels
+	 * are written. The source step is a 16.16 fixed-point accumulator: the
+	 * old code did a 64-bit multiply and divide PER OUTPUT PIXEL, which with
+	 * caches off was a large part of why the menu took so long to appear. */
 	dst_w = s->width;
 	dst_h = (uint32_t)(((uint64_t)dst_w * MK_STAGE0_PEACOCK_LOGO_HEIGHT) /
 	                   MK_STAGE0_PEACOCK_LOGO_WIDTH);
@@ -333,21 +381,77 @@ void mk_menu_draw_background(const mk_menu_surface_t *s)
 
 	logo_x = (s->width - dst_w) / 2U;
 	logo_y = (s->height - dst_h) / 2U;
+	xstep = ((uint32_t)MK_STAGE0_PEACOCK_LOGO_WIDTH << 16) / dst_w;
+	ystep = ((uint32_t)MK_STAGE0_PEACOCK_LOGO_HEIGHT << 16) / dst_h;
+	yacc = 0U;
 
-	for (y = 0U; y < dst_h; y++) {
-		uint32_t sy = (uint32_t)(((uint64_t)y *
-		                          MK_STAGE0_PEACOCK_LOGO_HEIGHT) / dst_h);
-		volatile uint8_t *line =
-			s->fb + ((uint64_t)(logo_y + y) * s->stride);
-		const uint8_t *src =
-			&g_peacock_logo_index[(uint64_t)sy *
-			                      (uint64_t)MK_STAGE0_PEACOCK_LOGO_WIDTH];
+	if (s->bpp == 3U) {
+		for (y = 0U; y < dst_h; y++) {
+			const uint8_t *src = &g_peacock_logo_mask[
+				(uint64_t)(yacc >> 16) *
+				MK_STAGE0_PEACOCK_LOGO_ROW_BYTES];
+			volatile uint8_t *p =
+				s->fb + ((uint64_t)(logo_y + y) * s->stride) +
+				((uint64_t)logo_x * 3U);
+			uint32_t xacc = 0U;
 
-		for (x = 0U; x < dst_w; x++) {
-			uint32_t sx = (uint32_t)(((uint64_t)x *
-			                          MK_STAGE0_PEACOCK_LOGO_WIDTH) / dst_w);
-			mk_menu_put_px(s, line, logo_x + x,
-			               g_peacock_logo_palette[src[sx]]);
+			for (x = 0U; x < dst_w; x++) {
+				uint32_t sx = xacc >> 16;
+
+				if ((src[sx >> 3] &
+				     (0x80U >> (sx & 7U))) != 0U) {
+					p[0] = 0xFFU;
+					p[1] = 0xFFU;
+					p[2] = 0xFFU;
+				}
+				p += 3;
+				xacc += xstep;
+			}
+			yacc += ystep;
+		}
+	} else if (s->bpp == 2U) {
+		for (y = 0U; y < dst_h; y++) {
+			const uint8_t *src = &g_peacock_logo_mask[
+				(uint64_t)(yacc >> 16) *
+				MK_STAGE0_PEACOCK_LOGO_ROW_BYTES];
+			volatile uint16_t *p = (volatile uint16_t *)
+				(s->fb + ((uint64_t)(logo_y + y) * s->stride) +
+				 ((uint64_t)logo_x * 2U));
+			uint32_t xacc = 0U;
+
+			for (x = 0U; x < dst_w; x++) {
+				uint32_t sx = xacc >> 16;
+
+				if ((src[sx >> 3] &
+				     (0x80U >> (sx & 7U))) != 0U) {
+					*p = 0xFFFFU;
+				}
+				p++;
+				xacc += xstep;
+			}
+			yacc += ystep;
+		}
+	} else {
+		for (y = 0U; y < dst_h; y++) {
+			const uint8_t *src = &g_peacock_logo_mask[
+				(uint64_t)(yacc >> 16) *
+				MK_STAGE0_PEACOCK_LOGO_ROW_BYTES];
+			volatile uint32_t *p = (volatile uint32_t *)
+				(s->fb + ((uint64_t)(logo_y + y) * s->stride) +
+				 ((uint64_t)logo_x * 4U));
+			uint32_t xacc = 0U;
+
+			for (x = 0U; x < dst_w; x++) {
+				uint32_t sx = xacc >> 16;
+
+				if ((src[sx >> 3] &
+				     (0x80U >> (sx & 7U))) != 0U) {
+					*p = 0xFFFFFFFFU;
+				}
+				p++;
+				xacc += xstep;
+			}
+			yacc += ystep;
 		}
 	}
 }
@@ -477,6 +581,39 @@ void mk_menu_render_footer(const mk_menu_surface_t *s, const mk_menu_model_t *m)
 	menu_footer_text(s, m, &g);
 }
 
+static void menu_render_row(const mk_menu_surface_t *s,
+                            const mk_menu_model_t *m, const menu_geom_t *g,
+                            uint32_t i)
+{
+	uint32_t ry = g->y0 + g->rows_top + (i * g->row_pitch);
+
+	mk_menu_fill_rect(s, g->x0 + g->row_inset, ry,
+	                  g->box_w - (2U * g->row_inset), g->row_h,
+	                  (i == m->selected) ? COL_ROW_SEL : COL_ROW_UNSEL);
+	mk_menu_text(s, g->x0 + g->row_inset + d2p(12U, s->width),
+	             ry + g->row_text_dy, g->tscale,
+	             (i == m->selected) ? COL_FG_SEL : COL_FG,
+	             m->items[i]);
+}
+
+void mk_menu_render_selection(const mk_menu_surface_t *s,
+                              const mk_menu_model_t *m,
+                              uint32_t previous_selected)
+{
+	menu_geom_t g;
+
+	if (!menu_geom(s, m, &g)) {
+		return;
+	}
+
+	if (previous_selected < m->item_count) {
+		menu_render_row(s, m, &g, previous_selected);
+	}
+	if (m->selected < m->item_count && m->selected != previous_selected) {
+		menu_render_row(s, m, &g, m->selected);
+	}
+}
+
 void mk_menu_render(const mk_menu_surface_t *s, const mk_menu_model_t *m)
 {
 	menu_geom_t g;
@@ -496,15 +633,7 @@ void mk_menu_render(const mk_menu_surface_t *s, const mk_menu_model_t *m)
 	}
 
 	for (i = 0U; i < m->item_count; i++) {
-		uint32_t ry = g.y0 + g.rows_top + (i * g.row_pitch);
-
-		mk_menu_fill_rect(s, g.x0 + g.row_inset, ry,
-		                  g.box_w - (2U * g.row_inset), g.row_h,
-		                  (i == m->selected) ? COL_ROW_SEL : COL_ROW_UNSEL);
-		mk_menu_text(s, g.x0 + g.row_inset + d2p(12U, s->width),
-		             ry + g.row_text_dy, g.tscale,
-		             (i == m->selected) ? COL_FG_SEL : COL_FG,
-		             m->items[i]);
+		menu_render_row(s, m, &g, i);
 	}
 
 	mk_menu_fill_rect(s, g.x0 + g.row_inset, g.help_y,

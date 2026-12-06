@@ -37,9 +37,9 @@ void mk_stage0_log_reset_watchdog_state(const char *tag);
 const char *mk_stage0_mtk_usb_get_lk_bootargs(void);
 void mk_stage0_qcom_set_abl_bootargs(const char *bootargs);
 
-/* On-screen boot status. No display driver here (ABL leaves a framebuffer up,
- * but painting it is future work), so this is a no-op that keeps the call sites
- * intact. */
+/* On-screen boot status: blank the panel and show one centered white line.
+ * Same behaviour and the same call sites as the MediaTek port, so progress is
+ * readable on a phone with no exposed UART. */
 void mk_ui_boot_status(const char *msg);
 
 /* Watchdog pet, called from the decompressor and FDT walker on long loops. The

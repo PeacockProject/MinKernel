@@ -635,7 +635,7 @@ static void boot_recovery(uint64_t fdt_ptr)
 	uint64_t rec_lba = 0ULL;
 	uint64_t rec_size = 0ULL;
 
-	qcom_fb_clear(0x00000000U);
+	mk_ui_boot_status("BOOTING PRP");
 	if (mk_recovery_region(&rec_lba, &rec_size)) {
 		uart_puts_all("[mk] recovery: booting PRP lba=0x");
 		uart_puthex64_all(rec_lba);
@@ -1065,6 +1065,7 @@ void mk_stage0_main(uint64_t fdt_ptr)
 	/* Does not return on success. If it returns, the boot failed and the
 	 * caller (entry.S) parks — a wedged phone is recoverable with fastboot,
 	 * a half-booted one is not. */
+	mk_ui_boot_status("BOOTING PEACOCKOS");
 	mk_boot_linux(fdt_ptr, boot_lba);
 	uart_puts_all("[mk] handoff returned — boot failed\r\n");
 }

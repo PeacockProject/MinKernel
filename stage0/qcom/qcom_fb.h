@@ -3,15 +3,11 @@
 
 #include <stdint.h>
 
-/* Framebuffer progress bands — the only debugging channel this phone has.
- *
- * A retail Redmi Note 8 exposes no UART pads, so uart_puts_all() writes into
- * the void and a failed boot is an indistinguishable black screen. But ABL
- * leaves the panel lit with its splash still displayed (that is what you see
- * frozen on a hung boot), so the framebuffer is live and ours to write.
- *
- * Each call to qcom_fb_band() fills the next horizontal stripe down the screen.
- * Counting stripes tells you exactly how far stage0 got — no console needed. */
+/* Framebuffer output. ABL leaves the panel lit with its splash still
+ * displayed, so stage0 can write to the screen without owning a display
+ * driver. The text console below is the real channel: a line of text says more
+ * than a colour. qcom_fb_band() survives from the earliest bring-up, when it
+ * was the only signal available before text drawing worked. */
 
 void qcom_fb_init(const void *fdt);
 
@@ -77,7 +73,8 @@ void qcom_fb_text_px(uint32_t px, uint32_t py, uint32_t scale, uint32_t fg,
  * Bit 0 = M (MMU on), bit 2 = C (D-cache on), bit 12 = I (I-cache on). */
 uint32_t qcom_sctlr(void);
 
-/* Paint the next band. Colour is 0x00RRGGBB. */
+/* Paint the next horizontal band. Colour is 0x00RRGGBB. Kept as a legacy
+ * bring-up aid for the very earliest code; normal progress uses text. */
 void qcom_fb_band(uint32_t rgb);
 
 #if defined(MK_C_STAGE_PAINT_TEST)

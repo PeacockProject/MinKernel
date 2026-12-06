@@ -32,15 +32,6 @@
 #include "qcom_uart.h"
 #include "mk_menu.h"
 
-/* The row-2 letter trail that found the wrong-dtb failure. Cheap, and it has
- * earned its keep more than once tonight — set to 0 for a clean menu. */
-#define MENU_TRACE 1
-#if MENU_TRACE
-#define MARK(slot, ch) mark((slot), (ch))
-#else
-#define MARK(slot, ch) do { } while (0)
-#endif
-
 /* Diagnostics at the top, where they paint first and stay visible. */
 #define ROW_DIAG0     0U
 #define ROW_DIAG1     1U
@@ -95,45 +86,24 @@ static __attribute__((noinline)) void copy_lbl(char *dst, const char *src,
 	dst[n] = '\0';
 }
 
-static __attribute__((noinline)) void mark(uint32_t slot, char c);
-
 /* Row 0/1: is the loop running, and what are the keys reading. An incrementing
  * counter, not a spinner: "it=" moving by a known amount tells you the poll
  * rate, where a rotating character only tells you it moved. */
 static __attribute__((noinline)) void draw_diag(uint32_t iter, uint8_t rt,
-                                                uint8_t gp, uint32_t sel,
-                                                int trace)
+                                                uint8_t gp, uint32_t sel)
 {
 	char l0[32];
 	char l1[32];
 
 	copy_lbl(l0, "  menu alive  it=____   ", sizeof(l0));
-	if (trace) { mark(1U, 'B'); }
 	put_hex16(&l0[17], (uint16_t)iter);
-	if (trace) { mark(2U, 'C'); }
 	qcom_fb_puts_at(0U, ROW_DIAG0, l0, COL_DIM, COL_BG);
-	if (trace) { mark(3U, 'D'); }
 
 	copy_lbl(l1, "  rt=__ gp=__ sel=_     ", sizeof(l1));
 	put_hex8(&l1[5], rt);
 	put_hex8(&l1[11], gp);
 	l1[18] = (char)('0' + (char)(sel & 0xFU));
-	if (trace) { mark(4U, 'E'); }
 	qcom_fb_puts_at(0U, ROW_DIAG1, l1, COL_DIM, COL_BG);
-	if (trace) { mark(5U, 'F'); }
-}
-
-/* Sequence marker: one letter at a fixed cell on row 2, so the screen
- * accumulates "ABCDE..." as the menu passes each checkpoint. A hang then shows
- * which call swallowed the CPU instead of leaving a blank screen that could
- * mean any of six things. */
-static __attribute__((noinline)) void mark(uint32_t slot, char c)
-{
-	char m[2];
-
-	m[0] = c;
-	m[1] = '\0';
-	qcom_fb_puts_at(slot + 2U, 2U, m, COL_FG, COL_BG);
 }
 
 /* Draw via the SHARED renderer in stage0/common/mk_menu.c — the same code the
@@ -141,11 +111,11 @@ static __attribute__((noinline)) void mark(uint32_t slot, char c)
  * terms of local fill/text helpers, which looked right but meant two renderers
  * to keep in step; the first change to either would have diverged them. The SoC
  * layer's only job is to say where the framebuffer is. */
-/* full != 0 repaints the whole card; otherwise only the footer strip.
- * The countdown ticks while nothing else changes, and repainting the card for
- * one digit is tens of thousands of uncached pixel writes -- visible as the
- * menu redrawing itself every tick. */
-static void draw_menu(uint32_t sel, uint32_t left, int counting, int full)
+/* The footer is a fixed control hint, so ticking the countdown does not change
+ * anything on screen: there is nothing to repaint until the selection moves or
+ * a key is pressed. A full repaint here also re-blits the card, which at
+ * 24bpp and no caches is tens of thousands of uncached pixel writes. */
+static void draw_menu(uint32_t sel)
 {
 	mk_menu_surface_t surf;
 	mk_menu_model_t model;
@@ -158,14 +128,30 @@ static void draw_menu(uint32_t sel, uint32_t left, int counting, int full)
 	model.item_count = (uint32_t)MENU_COUNT;
 	model.selected = sel;
 	model.help = "DOWN NEXT  UP PREV  PWR SELECT";
-	model.secs_left = left;
-	model.counting = (uint8_t)(counting != 0);
+	model.secs_left = 0U;
+	model.counting = 0U;
 
-	if (full) {
-		mk_menu_render(&surf, &model);
-	} else {
-		mk_menu_render_footer(&surf, &model);
-	}
+	mk_menu_render(&surf, &model);
+}
+
+/* Selection moved: repaint just the old and new rows. */
+static void draw_menu_selection(uint32_t sel, uint32_t prev_sel)
+{
+	mk_menu_surface_t surf;
+	mk_menu_model_t model;
+
+	qcom_fb_surface(&surf.fb, &surf.stride, &surf.width, &surf.height,
+	                &surf.bpp);
+
+	model.title = "PeacockOS bootloader";
+	model.items = MENU_TEXT;
+	model.item_count = (uint32_t)MENU_COUNT;
+	model.selected = sel;
+	model.help = "DOWN NEXT  UP PREV  PWR SELECT";
+	model.secs_left = 0U;
+	model.counting = 0U;
+
+	mk_menu_render_selection(&surf, &model, prev_sel);
 }
 
 /* One polling interval. Deliberately short: with caches off this is already
@@ -205,6 +191,8 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 	int prev_up = 0;
 	int prev_dn = 0;
 	int prev_pw = 0;
+	uint32_t prev_sel = 0U;
+	uint32_t last_diag = 0U;
 	uint8_t rt = 0U;
 	uint8_t gp = 0U;
 
@@ -212,26 +200,25 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 		return MENU_BOOT_PEACOCK;
 	}
 
+	/* qcom_fb_clear(0) has a wide zero-store fast path, so the shared
+	 * renderer is told the screen is already black instead of filling it a
+	 * second time through the generic per-pixel rectangle code. */
 	qcom_fb_clear(COL_BG);
-	MARK(0U, 'A');
 	{
-		/* Logo once, not per frame: ~930k uncached pixel writes. */
 		mk_menu_surface_t bg;
 		qcom_fb_surface(&bg.fb, &bg.stride, &bg.width, &bg.height,
 		                &bg.bpp);
-		mk_menu_draw_background(&bg);
+		mk_menu_draw_background_precleared(&bg);
 		qcom_fb_flush();
 	}
-	draw_diag(iter, rt, gp, sel, MENU_TRACE);
-	draw_menu(sel, 9U, counting, 1);
-	MARK(6U, 'G');
+	draw_diag(iter, rt, gp, sel);
+	draw_menu(sel);
 
 	uint32_t last_cmds = qcom_usb_cmd_count();
 
 	for (;;) {
 		uint32_t p;
 		int redraw = 0;
-		int tick_only = 0;
 
 		/* The menu can sit here for a long time (30k ticks on a
 		 * device without a USB backend), and repainting the card is a
@@ -254,16 +241,12 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 			}
 #endif
 
-			if (iter == 0U) { MARK(7U, 'H'); }
 			up = qcom_key_volup_held();
-			if (iter == 0U) { MARK(8U, 'I'); }
 			dn = qcom_key_voldown_held();
 			pw = qcom_key_power_held();
-			if (iter == 0U) { MARK(9U, 'J'); }
 
 			iter++;
 			(void)qcom_keys_raw(&rt, &gp);
-			if (iter == 1U) { MARK(10U, 'K'); }
 
 			if (up && !prev_up) {
 				sel = (sel == 0U) ? ((uint32_t)MENU_COUNT - 1U)
@@ -312,22 +295,19 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 				uart_puts_all("[mk] menu: timeout, default\r\n");
 				return MENU_BOOT_PEACOCK;
 			}
-			tick_only = 1;
 		}
 
-		draw_diag(iter, rt, gp, sel, 0);
-		/* The digit is the remaining ticks scaled onto 9..0, so the
-		 * countdown reads the same however the poll rate is tuned — a
-		 * tick is not a second and never was.
-		 *
-		 * A moved selection changes the rows and needs the whole card; a
-		 * tick changes one digit and only needs the footer strip. */
+		/* The diagnostic rows are a development aid, not something the user
+		 * needs redrawn every frame: refresh them roughly every eighth
+		 * outer pass, and immediately when the selection moves so the
+		 * sel= digit stays honest. */
+		if (redraw || (iter - last_diag) >= (POLLS_PER_FRAME * 8U)) {
+			draw_diag(iter, rt, gp, sel);
+			last_diag = iter;
+		}
 		if (redraw) {
-			draw_menu(sel, ((timeout_ticks - ticks) * 9U) / timeout_ticks,
-			          counting, 1);
-		} else if (tick_only) {
-			draw_menu(sel, ((timeout_ticks - ticks) * 9U) / timeout_ticks,
-			          counting, 0);
+			draw_menu_selection(sel, prev_sel);
+			prev_sel = sel;
 		}
 	}
 }

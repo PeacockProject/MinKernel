@@ -50,16 +50,27 @@ typedef struct {
  * a shorter string cannot leave the tail of a longer one behind. */
 void mk_menu_render(const mk_menu_surface_t *s, const mk_menu_model_t *m);
 
-/* Repaint only the footer strip. Use this for the countdown: it ticks while
- * nothing else changes, and a whole-card repaint every second is thousands of
- * uncached pixel writes for one digit. */
+/* Repaint only the two rows whose selection changed. A row is ~1/8th of the
+ * card, so scrolling costs two row paints instead of a full card repaint.
+ * Pass the selection the screen was last drawn with. */
+void mk_menu_render_selection(const mk_menu_surface_t *s,
+                              const mk_menu_model_t *m,
+                              uint32_t previous_selected);
+
+/* Repaint only the footer strip. The current footer is a fixed control hint,
+ * so this is only needed if a caller starts putting changing text here. */
 void mk_menu_render_footer(const mk_menu_surface_t *s, const mk_menu_model_t *m);
 
 /* Paint the background: black, with the Peacock logo centred. Separate from
- * mk_menu_render() on purpose — the logo is ~930k pixels and the framebuffer is
+ * mk_menu_render() on purpose — the logo is large and the framebuffer is
  * uncached here, so redrawing it on every selection change would make the menu
  * crawl. Call it once when the menu opens. */
 void mk_menu_draw_background(const mk_menu_surface_t *s);
+
+/* Same, but the caller has already filled the panel black (the Qualcomm port
+ * has a faster full-screen zero path than the generic rectangle fill). Skips
+ * the redundant full-screen clear and only draws the wordmark and logo. */
+void mk_menu_draw_background_precleared(const mk_menu_surface_t *s);
 
 /* Primitives, exposed because both ports already had their own copies and the
  * boot-status and charging screens use them too. */

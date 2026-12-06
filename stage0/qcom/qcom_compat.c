@@ -2,7 +2,9 @@
 
 #include "qcom_compat.h"
 #include "qcom_fb.h"
+#include "qcom_font.h"
 #include "qcom_soc.h"
+#include "mk_common.h"
 
 /* --- restore hooks -------------------------------------------------------
  * All no-ops, and that is the point: this port reprograms no hardware. It
@@ -91,21 +93,57 @@ const char *mk_stage0_mtk_usb_get_lk_bootargs(void)
 }
 
 /* --- on-screen status ----------------------------------------------------
- * ABL leaves a framebuffer configured, so painting boot status is possible and
- * is the obvious next debugging channel on a phone with no exposed UART. Until
- * then this keeps the call sites intact rather than deleting them.
+ * ABL leaves a framebuffer configured, so boot progress gets a sentence on the
+ * panel instead of a coloured band that has to be memorised. This mirrors the
+ * MediaTek port: blank the screen, then one white line centered at a scale
+ * derived from the panel width (360 logical pixels wide, so 1080-wide panels
+ * get 3x text and 720-wide ones 2x).
  */
 void mk_ui_boot_status(const char *msg)
 {
+	uint32_t w;
+	uint32_t h;
+	uint32_t scale;
+	uint32_t len;
+	uint32_t text_w;
+	uint32_t x;
+	uint32_t y;
+
 	if (msg == 0) {
 		return;
 	}
 	uart_puts_all("[mk] ");
 	uart_puts_all(msg);
 	uart_puts_all("\r\n");
-	/* mk_boot.c already calls this at every stage, so painting here gives
-	 * progress reporting through the whole boot for free. */
-	qcom_fb_band(FB_CYAN);
+
+	w = qcom_fb_width();
+	h = qcom_fb_height();
+	if (w == 0U || h == 0U) {
+		return;
+	}
+
+	scale = w / 360U;
+	if (scale == 0U) {
+		scale = 1U;
+	}
+	len = mk_strlen(msg);
+	text_w = len * FONT_W * scale;
+	if (text_w > w) {
+		/* Far too long for the panel at this scale: fall back to 1x,
+		 * and if it still does not fit there is nothing sensible to
+		 * draw. */
+		scale = 1U;
+		text_w = len * FONT_W;
+	}
+	if (text_w > w) {
+		return;
+	}
+
+	x = (w - text_w) / 2U;
+	y = (h - (FONT_H * scale)) / 2U;
+
+	qcom_fb_clear(0U);
+	qcom_fb_text_px(x, y, scale, FB_WHITE, msg);
 }
 
 /* --- console ring --------------------------------------------------------- */

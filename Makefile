@@ -417,6 +417,12 @@ $(STAGE0_OUT_DIR)/%.o: $(STAGE0_DIR)/%.c | $(STAGE0_OUT_DIR)
 $(STAGE0_OUT_DIR)/%.o: stage0/common/%.c | $(STAGE0_OUT_DIR)
 	$(CLANG) $(QCOM_CFLAGS) -c $< -o $@
 
+# Pattern rules cannot see files pulled in with #include. mk_menu.c embeds the
+# generated logo; without this, regenerating the asset would leave a stale
+# object behind until someone thought to run make clean.
+$(STAGE0_OUT_DIR)/mk_menu.o: stage0/common/mk_menu.h stage0/common/peacock_logo_asset.h
+$(STAGE0_OUT_DIR)/qcom_compat.o: $(STAGE0_DIR)/qcom_font.h $(STAGE0_DIR)/mk_common.h
+
 # The loader reads a 32-bit appended-DTB offset from the arm64 Image header at
 # 0x2C. Leave the bare Image untouched and make a trailer copy.
 ifdef DEVICE_APPEND_DTB

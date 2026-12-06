@@ -1725,6 +1725,7 @@ static void mk_boot_linux_common(uint64_t fdt_ptr, uint64_t boot_lba,
 	}
 	uart_puts_all("\r\n");
 
+	mk_ui_boot_status("Loading kernel");
 	if (kernel_override != 0U) {
 		if (kernel_override_size == 0U) {
 			uart_puts_all("[mk] boot: staged kernel empty\r\n");

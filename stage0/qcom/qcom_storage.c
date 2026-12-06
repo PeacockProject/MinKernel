@@ -19,12 +19,11 @@
  * the card in a state the kernel's own driver then has to recover from.
  *
  * So this issues CMD17/CMD18-style reads and CMD24/CMD25 writes against the
- * controller in the state ABL left it. Reads and single-sector writes use PIO.
- * Multi-block writes use ADMA2 with auto CMD23, the same combination lk2nd
- * uses on this controller: CMD25 in PIO mode never raises BUF_WRITE_READY
- * here, while the DMA engine drives the data phase correctly. Stage0 runs
- * with the D-cache off (entry.S), so descriptor tables and buffers are
- * coherent without any cache maintenance.
+ * controller in the state ABL left it. Multi-block reads and writes use ADMA2
+ * with auto CMD23; single sectors and the fallback path use PIO. CMD25 in PIO
+ * mode never raises BUF_WRITE_READY here, while the DMA engine drives the data
+ * phase correctly. Stage0 runs with the D-cache off (entry.S), so descriptor
+ * tables and buffers are coherent without any cache maintenance.
  *
  * Everything here is polled — stage0 runs with interrupts off.
  */
@@ -101,6 +100,7 @@
 #define CMD_INDEX_CHECK         (1U << 4)
 #define CMD_DATA_PRESENT        (1U << 5)
 #define MMC_READ_SINGLE_BLOCK   17U
+#define MMC_READ_MULTIPLE_BLOCK 18U
 #define MMC_WRITE_BLOCK         24U
 #define MMC_WRITE_MULTIPLE_BLOCK 25U
 #define MMC_STOP_TRANSMISSION   12U
@@ -126,6 +126,9 @@
 
 /* HOST_CONTROL (0x28) DMA select: bits 4:3, 10b = ADMA2 32-bit. */
 #define HOST_CTRL_DMA_ADMA2_32  0x10U
+#define HOST_CTRL_4BIT          0x02U
+#define HOST_CTRL_HIGH_SPEED    0x04U
+#define HOST_CTRL_8BIT          0x20U
 /* CAPABILITIES bit 19: ADMA2 support. */
 #define CAPS_ADMA2              (1U << 19)
 
@@ -149,6 +152,10 @@ struct adma2_desc {
 static struct adma2_desc g_adma_desc[ADMA_DESC_MAX]
 	__attribute__((aligned(64)));
 static uint8_t g_adma_ok;
+/* A controller or card that rejects CMD18+ADMA once is not going to start
+ * accepting it later in the same boot; remember the failure and use PIO for
+ * the rest of the load instead of retrying and logging per chunk. */
+static uint8_t g_adma_read_ok = 1U;
 
 /* Long enough for a slow card, short enough that a wedged controller does not
  * hang the boot forever. Pure spin — no timer is set up this early. */
@@ -158,6 +165,13 @@ static uint8_t g_storage_ready;
 /* Byte- vs block-addressed: cards >2GB are block addressed. eMMC on this phone
  * is far larger, so LBA is passed directly. Kept explicit rather than assumed. */
 static uint8_t g_block_addressed = 1U;
+
+/* Defined with the read path, but needed by the re-init that runs before it. */
+static int sdhci_read_pio(uint64_t lba, uint8_t *out512);
+static void adma2_fill(const uint8_t *in, uint32_t bytes);
+#if defined(MK_SOC_MSM8953)
+static int sdhci_upgrade_bus(void);
+#endif
 
 static inline uint32_t mmio_r32(unsigned long addr)
 {
@@ -574,10 +588,15 @@ int mk_stage0_storage_reinit(int full_reset)
 		return 0;
 	}
 
-	/* Identification is done at 400 kHz; 25 MHz default speed is the
-	 * fastest timing the card is guaranteed to accept before any EXT_CSD
-	 * bus-width/HS switch, and it keeps kernel loading practical. */
-	(void)sdhci_set_clock_khz(25000U);
+	/* Identification is done at 400 kHz. Move to 25 MHz default speed
+	 * first, then try the card's wider/high-speed modes: the upgrade
+	 * verifies each step against a known-good sector and restores this
+	 * setting if anything fails. */
+	if (!sdhci_set_clock_khz(25000U)) {
+		return 0;
+	}
+	(void)sdhci_upgrade_bus();
+
 	g_storage_ready = 1U;
 	uart_puts_all("[mk] emmc: card ready\r\n");
 	return 1;
@@ -712,16 +731,17 @@ void mk_stage0_storage_dump(const char *tag)
 #endif
 }
 
-int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
+/* One 512-byte sector through the PIO buffer. The controller must already be
+ * initialised: this is the primitive used both by the public single-sector
+ * wrapper and by the bus-width upgrade, which runs before g_storage_ready is
+ * set and therefore must not call mk_stage0_storage_init(). */
+static int sdhci_read_pio(uint64_t lba, uint8_t *out512)
 {
 	uint32_t i;
 	uint32_t w;
 	uint32_t arg;
 
 	if (out512 == 0) {
-		return 0;
-	}
-	if (mk_stage0_storage_init() == 0) {
 		return 0;
 	}
 
@@ -787,6 +807,285 @@ int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
 	return 1;
 }
 
+int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
+{
+	if (out512 == 0) {
+		return 0;
+	}
+	if (mk_stage0_storage_init() == 0) {
+		return 0;
+	}
+	return sdhci_read_pio(lba, out512);
+}
+
+/* Multi-block read through ADMA2 with auto CMD23, the read counterpart of
+ * sdhci_write_adma(). The MSM8953 data engine drives both directions this way;
+ * CMD17 PIO remains the fallback for the last odd sector and for controllers
+ * that do not advertise ADMA2. */
+static int sdhci_read_adma(uint64_t lba, uint8_t *out, uint32_t count)
+{
+	uint32_t i;
+	uint32_t st;
+	uint32_t arg;
+
+	if (count == 0U || count > ADMA_CHUNK_SECTORS || out == 0 ||
+	    g_adma_ok == 0U) {
+		return 0;
+	}
+
+	if (!wait_clear(SDHC1_BASE + SDHCI_PRESENT_STATE,
+	                STATE_CMD_INHIBIT | STATE_DAT_INHIBIT)) {
+		uart_puts_all("[mk] emmc: adma read busy\r\n");
+		return 0;
+	}
+	mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+
+	adma2_fill(out, count * 512U);
+
+	arg = g_block_addressed ? (uint32_t)lba : (uint32_t)(lba * 512ULL);
+
+	mmio_w8(SDHC1_BASE + SDHCI_TIMEOUT_CONTROL, 0x0FU);
+	mmio_w16(SDHC1_BASE + SDHCI_BLOCK_SIZE, 512U);
+	mmio_w16(SDHC1_BASE + SDHCI_BLOCK_COUNT, (uint16_t)count);
+	mmio_w32(SDHC1_BASE + SDHCI_ARGUMENT, arg);
+	/* Auto CMD23 takes its argument from Argument 2. */
+	mmio_w32(SDHC1_BASE + SDHCI_ARG2, count);
+	mmio_w32(SDHC1_BASE + SDHCI_ADMA_ADDRESS,
+	         (uint32_t)(unsigned long)&g_adma_desc[0]);
+	mmio_w16(SDHC1_BASE + SDHCI_TRANSFER_MODE,
+	         (uint16_t)(XFER_DMA_EN | XFER_READ | XFER_BLOCK_COUNT_EN |
+	                    XFER_MULTI | XFER_AUTO_CMD23));
+	mmio_w16(SDHC1_BASE + SDHCI_COMMAND,
+	         (uint16_t)((MMC_READ_MULTIPLE_BLOCK << 8) |
+	                    CMD_RESP_LEN_48 | CMD_CRC_CHECK |
+	                    CMD_INDEX_CHECK | CMD_DATA_PRESENT));
+
+	if (!wait_int(INT_CMD_COMPLETE)) {
+		uart_puts_all("[mk] emmc: adma read cmd failed int=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS));
+		uart_puts_all(" pstate=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_PRESENT_STATE));
+		uart_puts_all("\r\n");
+		mk_stage0_storage_reset_lines();
+		return 0;
+	}
+
+	/* Transfer Complete outranks a simultaneous Data Timeout in the
+	 * SDHCI error rules, so test it first. */
+	st = 0U;
+	for (i = 0U; i < POLL_LIMIT; i++) {
+		st = mmio_r32(SDHC1_BASE + SDHCI_INT_STATUS);
+		if ((st & INT_XFER_COMPLETE) != 0U) {
+			break;
+		}
+		if ((st & INT_ERROR) != 0U) {
+			break;
+		}
+	}
+	if ((st & INT_XFER_COMPLETE) == 0U) {
+		uart_puts_all("[mk] emmc: adma read xfer failed int=");
+		uart_puthex64_all(st);
+		uart_puts_all(" pstate=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_PRESENT_STATE));
+		uart_puts_all(" r1=");
+		uart_puthex64_all(mmio_r32(SDHC1_BASE + SDHCI_RESPONSE));
+		uart_puts_all("\r\n");
+		mk_stage0_storage_reset_lines();
+		return 0;
+	}
+
+	mmio_w32(SDHC1_BASE + SDHCI_INT_STATUS, 0xFFFFFFFFU);
+	return 1;
+}
+
+int mk_stage0_storage_read_sectors(uint64_t lba, uint8_t *out,
+                                   uint32_t sector_count)
+{
+	if (out == 0 || sector_count == 0U) {
+		return 0;
+	}
+	if (mk_stage0_storage_init() == 0) {
+		return 0;
+	}
+
+	while (sector_count != 0U) {
+		uint32_t todo = (sector_count > ADMA_CHUNK_SECTORS)
+		                    ? ADMA_CHUNK_SECTORS : sector_count;
+		uint32_t n;
+
+		/* ADMA2 descriptors address words. Every caller in stage0
+		 * passes an aligned load buffer, but do not assume it. */
+		if (todo > 1U && g_adma_ok != 0U && g_adma_read_ok != 0U &&
+		    (((uintptr_t)out) & 0x3U) == 0U) {
+			if (sdhci_read_adma(lba, out, todo)) {
+				lba += (uint64_t)todo;
+				out += (uint64_t)todo * 512U;
+				sector_count -= todo;
+				pet_wdt();
+				continue;
+			}
+			g_adma_read_ok = 0U;
+			uart_puts_all("[mk] emmc: ADMA read unavailable, using PIO\r\n");
+		}
+
+		for (n = 0U; n < todo; n++) {
+			if (!sdhci_read_pio(lba + n, out + (uint64_t)n * 512U)) {
+				return 0;
+			}
+		}
+		lba += (uint64_t)todo;
+		out += (uint64_t)todo * 512U;
+		sector_count -= todo;
+		pet_wdt();
+	}
+	return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Bus width / timing upgrade                                          */
+/* ------------------------------------------------------------------ */
+
+#if defined(MK_SOC_MSM8953)
+/* The GPT header plus its partition entries are stable for the whole boot.
+ * Reading 16 sectors at the known-good setting and again after each switch is
+ * cheap (~8 KiB) and catches marginal timing that a single sector would miss. */
+#define BUS_PROBE_SECTORS 16U
+static uint8_t g_bus_before[BUS_PROBE_SECTORS * 512U]
+	__attribute__((aligned(4)));
+static uint8_t g_bus_after[BUS_PROBE_SECTORS * 512U]
+	__attribute__((aligned(4)));
+
+static int sdhci_read_probe(uint8_t *dst)
+{
+	uint32_t s;
+
+	for (s = 0U; s < BUS_PROBE_SECTORS; s++) {
+		if (!sdhci_read_pio(1U + s, dst + s * 512U)) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* HOST_CONTROL carries the data width and the legacy high-speed bit;
+ * HOST_CONTROL2 UHS bits select SDR25 on this controller. The SD clock is
+ * stopped across the change, as lk2nd's eMMC high-speed path does: the card
+ * and host must not sample a half-switched bus. */
+static void sdhci_set_host_bus(uint32_t width_bits, int high_speed)
+{
+	uint32_t clk = mmio_r32(SDHC1_BASE + SDHCI_CLOCK_CONTROL);
+	uint8_t hc = 0U;
+	uint16_t hc2;
+
+	mmio_w32(SDHC1_BASE + SDHCI_CLOCK_CONTROL, clk & ~CLK_SD_EN);
+
+	if (g_adma_ok != 0U) {
+		hc = HOST_CTRL_DMA_ADMA2_32;
+	}
+	hc = (uint8_t)(hc | (uint8_t)width_bits);
+	if (high_speed) {
+		hc = (uint8_t)(hc | HOST_CTRL_HIGH_SPEED);
+	}
+	mmio_w8(SDHC1_BASE + SDHCI_HOST_CONTROL, hc);
+
+	/* Only the UHS mode field changes; preserve signalling-voltage and
+	 * other bits the controller may have been programmed with. */
+	hc2 = (uint16_t)(mmio_r16(SDHC1_BASE + SDHCI_HOST_CONTROL2) &
+	                 (uint16_t)~0x0007U);
+	if (high_speed) {
+		hc2 = (uint16_t)(hc2 | 0x0001U);
+	}
+	mmio_w16(SDHC1_BASE + SDHCI_HOST_CONTROL2, hc2);
+
+	mmio_w32(SDHC1_BASE + SDHCI_CLOCK_CONTROL, clk);
+}
+
+static int sdhci_verify_bus(void)
+{
+	uint32_t i;
+
+	if (!sdhci_read_probe(g_bus_after)) {
+		return 0;
+	}
+	for (i = 0U; i < sizeof(g_bus_after); i++) {
+		if (g_bus_after[i] != g_bus_before[i]) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int sdhci_revert_bus(void)
+{
+	(void)sdhci_set_clock_khz(25000U);
+	(void)sdhci_switch(183U, 0U);
+	sdhci_set_host_bus(0U, 0);
+	(void)sdhci_switch(185U, 0U);
+	if (!sdhci_verify_bus()) {
+		uart_puts_all("[mk] emmc: default bus verify failed\r\n");
+		return 0;
+	}
+	uart_puts_all("[mk] emmc: default 1-bit 25 MHz restored\r\n");
+	return 1;
+}
+
+/* Daisy's card is capable of far more than the 1-bit default-speed mode the
+ * identification sequence leaves it in, and the kernel reads it at ~90 MB/s.
+ * Moving to 8-bit at 25 MHz alone cuts the kernel/initramfs transfer by ~8x;
+ * 52 MHz high speed doubles that again. Every step is verified by re-reading
+ * the partition table, and each failure falls back to the last known-good
+ * configuration rather than leaving a half-switched bus behind. */
+static int sdhci_upgrade_bus(void)
+{
+	uint32_t width_bits;
+
+	if (!sdhci_read_probe(g_bus_before)) {
+		uart_puts_all("[mk] emmc: upgrade skipped (probe read failed)\r\n");
+		return 0;
+	}
+
+	if (sdhci_switch(183U, 2U)) {           /* BUS_WIDTH = 8 bit */
+		width_bits = HOST_CTRL_8BIT;
+	} else if (sdhci_switch(183U, 1U)) {    /* BUS_WIDTH = 4 bit */
+		width_bits = HOST_CTRL_4BIT;
+	} else {
+		uart_puts_all("[mk] emmc: wide bus rejected\r\n");
+		return 0;
+	}
+
+	sdhci_set_host_bus(width_bits, 0);
+	if (!sdhci_verify_bus()) {
+		uart_puts_all("[mk] emmc: wide bus verify failed\r\n");
+		(void)sdhci_revert_bus();
+		return 0;
+	}
+	uart_puts_all(width_bits == HOST_CTRL_8BIT
+	              ? "[mk] emmc: 8-bit bus\r\n"
+	              : "[mk] emmc: 4-bit bus\r\n");
+
+	if (!sdhci_switch(185U, 1U)) {          /* HS_TIMING = high speed */
+		uart_puts_all("[mk] emmc: HS_TIMING rejected\r\n");
+		return 1;
+	}
+
+	sdhci_set_host_bus(width_bits, 1);
+	if (!sdhci_set_clock_khz(52000U) || !sdhci_verify_bus()) {
+		uart_puts_all("[mk] emmc: high speed failed, back to 25 MHz\r\n");
+		(void)sdhci_set_clock_khz(25000U);
+		sdhci_set_host_bus(width_bits, 0);
+		(void)sdhci_switch(185U, 0U);
+		if (!sdhci_verify_bus()) {
+			(void)sdhci_revert_bus();
+			return 0;
+		}
+		return 1;
+	}
+
+	uart_puts_all("[mk] emmc: high speed ready\r\n");
+	return 1;
+}
+#endif /* MK_SOC_MSM8953 */
+
 /* ------------------------------------------------------------------ */
 /* Write path                                                          */
 /* ------------------------------------------------------------------ */
@@ -821,7 +1120,8 @@ static int sdhci_write_adma(uint64_t lba, const uint8_t *in, uint32_t count)
 	uint32_t st;
 	uint32_t arg;
 
-	if (count == 0U || count > 0xFFFFU || in == 0 || g_adma_ok == 0U) {
+	if (count == 0U || count > ADMA_CHUNK_SECTORS || count > 0xFFFFU ||
+	    in == 0 || g_adma_ok == 0U) {
 		return 0;
 	}
 	if (mk_stage0_storage_init() == 0) {

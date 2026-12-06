@@ -3,12 +3,17 @@
 
 #include <stdint.h>
 
-/* The entire storage contract stage0 needs: read one 512-byte sector.
- * mk_ext2.c is written against this and nothing else, which is why the ext2 /
- * FDT / extlinux code ports between SoCs untouched.
+/* The entire storage contract stage0 needs: read one 512-byte sector, or a
+ * contiguous run of them. On Qualcomm the run path uses ADMA2 and is an order
+ * of magnitude faster than issuing CMD17 per sector; callers that can express
+ * a read as a range should use it. mk_ext2.c is written against this and
+ * nothing else, which is why the ext2 / FDT / extlinux code ports between SoCs
+ * untouched.
  *
  * Returns 1 on success, 0 on failure. */
 int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512);
+int mk_stage0_storage_read_sectors(uint64_t lba, uint8_t *out,
+                                   uint32_t sector_count);
 
 /* Write one 512-byte sector, and a contiguous run of them. These use the same
  * polled PIO path as the reader (no DMA descriptors, no cache coherency

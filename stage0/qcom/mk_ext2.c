@@ -48,20 +48,17 @@ static int e2_read_block_into(const mk_ext2_t *ctx, uint32_t block_no,
 {
 	uint64_t lba = ctx->part_lba +
 		       (uint64_t) block_no * (uint64_t) ctx->sectors_per_block;
-	uint32_t s;
 	uint32_t n_sectors = ctx->sectors_per_block;
 
 	if (n_sectors * 512U > max_bytes) {
 		n_sectors = max_bytes / 512U;
 	}
-
-	for (s = 0U; s < n_sectors; s++) {
-		mk_stage0_storage_pet_wdt();
-		if (!mk_stage0_storage_read_sector(lba + s, dst + s * 512U)) {
-			return 0;
-		}
+	if (n_sectors == 0U) {
+		return 0;
 	}
-	return 1;
+
+	mk_stage0_storage_pet_wdt();
+	return mk_stage0_storage_read_sectors(lba, dst, n_sectors);
 }
 
 /* ------------------------------------------------------------------ */
@@ -559,24 +556,94 @@ void mk_ext2_list_dir(const mk_ext2_t *ctx, const char *path)
 /* File load                                                            */
 /* ------------------------------------------------------------------ */
 
+#define E2_RUN_MAX_BYTES (2U * 1024U * 1024U)
+
 typedef struct {
 	const mk_ext2_t *ctx;
 	uint8_t         *dst;
 	uint32_t         dst_max;
 	uint32_t         file_size;
 	uint32_t         written;   /* highest byte index written + 1 */
+	uint32_t         run_start; /* first logical block in the run */
+	uint32_t         run_phys;  /* first physical block in the run */
+	uint32_t         run_len;   /* blocks accumulated in the run */
 	int              error;
 } e2_load_t;
+
+/* Read the accumulated physically contiguous run into its final place. Whole
+ * sectors go straight into dst; a trailing partial sector is staged through a
+ * small buffer so dst is never overrun past file_size. Runs are capped at
+ * 2 MiB, which is one full ADMA2 transfer on the Qualcomm path. */
+static int e2_load_flush(e2_load_t *lc)
+{
+	uint32_t block_off;
+	uint32_t bytes;
+	uint32_t sectors;
+	uint32_t tail;
+	uint64_t lba;
+	uint8_t tail_buf[512];
+
+	if (lc->run_len == 0U) {
+		return 1;
+	}
+
+	block_off = lc->run_start * lc->ctx->block_size;
+	bytes = lc->run_len * lc->ctx->block_size;
+	lc->run_len = 0U;
+
+	if (block_off >= lc->file_size) {
+		return 1;
+	}
+	if (bytes > lc->file_size - block_off) {
+		bytes = lc->file_size - block_off;
+	}
+	if (block_off + bytes > lc->dst_max) {
+		lc->error = 1;
+		return 0;
+	}
+
+	lba = lc->ctx->part_lba +
+	      (uint64_t) lc->run_phys *
+	      (uint64_t) lc->ctx->sectors_per_block;
+
+	sectors = bytes / 512U;
+	tail = bytes % 512U;
+
+	if (sectors != 0U) {
+		mk_stage0_storage_pet_wdt();
+		if (!mk_stage0_storage_read_sectors(lba, lc->dst + block_off,
+		                                    sectors)) {
+			lc->error = 1;
+			return 0;
+		}
+	}
+	if (tail != 0U) {
+		uint32_t i;
+
+		if (!mk_stage0_storage_read_sectors(lba + sectors,
+		                                    tail_buf, 1U)) {
+			lc->error = 1;
+			return 0;
+		}
+		for (i = 0U; i < tail; i++) {
+			lc->dst[block_off + sectors * 512U + i] = tail_buf[i];
+		}
+	}
+
+	if (block_off + bytes > lc->written) {
+		lc->written = block_off + bytes;
+	}
+	return 1;
+}
 
 static int e2_load_block_cb(void *arg, uint32_t log_block, uint32_t phys_block)
 {
 	e2_load_t *lc = (e2_load_t *) arg;
 	uint32_t block_off = log_block * lc->ctx->block_size;
 	uint32_t to_copy;
-	uint32_t s;
-	uint8_t tmp[512];
 
 	if (block_off >= lc->file_size) {
+		(void) e2_load_flush(lc);
 		return 0;
 	}
 	to_copy = lc->ctx->block_size;
@@ -588,39 +655,25 @@ static int e2_load_block_cb(void *arg, uint32_t log_block, uint32_t phys_block)
 		return 0;
 	}
 
-	for (s = 0U; s < lc->ctx->sectors_per_block; s++) {
-		uint64_t lba = lc->ctx->part_lba +
-			       (uint64_t) phys_block *
-			       (uint64_t) lc->ctx->sectors_per_block +
-			       (uint64_t) s;
-		uint32_t sector_off = s * 512U;
-		uint32_t chunk;
-		uint32_t i;
-
-		if (sector_off >= to_copy) {
-			break;
-		}
-		chunk = 512U;
-		if (sector_off + chunk > to_copy) {
-			chunk = to_copy - sector_off;
-		}
-
-		mk_stage0_storage_pet_wdt();
-		if (!mk_stage0_storage_read_sector(lba, tmp)) {
-			lc->error = 1;
-			return 0;
-		}
-
-		for (i = 0U; i < chunk; i++) {
-			lc->dst[block_off + sector_off + i] = tmp[i];
-		}
+	/* Extend an existing run only while the blocks are logically and
+	 * physically adjacent. A hole or a fragmented extent ends it. */
+	if (lc->run_len != 0U &&
+	    log_block == lc->run_start + lc->run_len &&
+	    phys_block == lc->run_phys + lc->run_len &&
+	    (lc->run_len + 1U) * lc->ctx->block_size <= E2_RUN_MAX_BYTES) {
+		lc->run_len++;
+		return 1;
 	}
 
-	if (block_off + to_copy > lc->written) {
-		lc->written = block_off + to_copy;
+	if (!e2_load_flush(lc)) {
+		return 0;
 	}
 
-	return (block_off + to_copy < lc->file_size) ? 1 : 0;
+	lc->run_start = log_block;
+	lc->run_phys  = phys_block;
+	lc->run_len   = 1U;
+
+	return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -702,10 +755,16 @@ int mk_ext2_load_file(const mk_ext2_t *ctx, const char *path,
 	lc.dst_max   = dst_max;
 	lc.file_size = e2_le32(inode_buf + INO_SIZE);
 	lc.written   = 0U;
+	lc.run_start = 0U;
+	lc.run_phys  = 0U;
+	lc.run_len   = 0U;
 	lc.error     = 0;
 
 	(void) e2_iter_blocks(ctx, inode_buf, e2_load_block_cb, &lc);
 
+	if (!lc.error && !e2_load_flush(&lc)) {
+		lc.error = 1;
+	}
 	if (lc.error) {
 		return -1;
 	}

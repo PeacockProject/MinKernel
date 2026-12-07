@@ -64,7 +64,9 @@
 #define MK_INITRD_ADDR        0x50000000UL
 #define MK_FDT_COPY_ADDR      0x54000000UL
 #define MK_FDT_MAX_SIZE       (2U * 1024U * 1024U)
-#define MK_GZIP_MAX_SIZE      (20U * 1024U * 1024U)
+/* 32 MiB ends at 0x4E000000, still 32 MiB below the initrd at 0x50000000.
+ * Needed for larger LZ4 kernels (ginkgo's PRP kernel is ~26 MiB). */
+#define MK_GZIP_MAX_SIZE      (32U * 1024U * 1024U)
 /* Big enough for a real PRP initramfs: daisy's 0.0.35 ramdisk is 10,984,607
  * bytes gzipped, already over the old 10 MiB ceiling. 32 MiB still fits
  * comfortably at 0x50000000 and leaves the FDT staging area alone. */

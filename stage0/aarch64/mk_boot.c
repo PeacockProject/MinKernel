@@ -54,7 +54,8 @@
 #define MK_INITRD_ADDR        0x50000000UL
 #define MK_FDT_COPY_ADDR      0x54000000UL
 #define MK_FDT_MAX_SIZE       (2U * 1024U * 1024U)
-#define MK_GZIP_MAX_SIZE      (20U * 1024U * 1024U)
+/* 32 MiB ends at 0x4E000000, still 32 MiB below the initrd at 0x50000000. */
+#define MK_GZIP_MAX_SIZE      (32U * 1024U * 1024U)
 #define MK_INITRD_MAX_SIZE    (10U * 1024U * 1024U)
 #define MK_KERNEL_MAX_SIZE    (64U * 1024U * 1024U)
 

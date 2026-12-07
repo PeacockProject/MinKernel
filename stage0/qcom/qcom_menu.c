@@ -234,10 +234,17 @@ menu_action_t qcom_menu_run(uint32_t timeout_ticks)
 
 #if defined(MK_DEVICE_HAS_FASTBOOT_USB)
 			/* The menu owns USB after enumeration, so "oem boot"
-			 * arrives here, not in the fastboot window. */
+			 * arrives here, not in the fastboot window. "oem
+			 * recovery" has the same handoff: stage0's pre-menu
+			 * check cannot see it because enumeration exits the
+			 * fastboot window before the command is parsed. */
 			if (qcom_usb_boot_requested()) {
 				uart_puts_all("[mk] menu: boot requested via USB\r\n");
 				return MENU_BOOT_PEACOCK;
+			}
+			if (qcom_usb_recovery_requested()) {
+				uart_puts_all("[mk] menu: recovery requested via USB\r\n");
+				return MENU_RECOVERY;
 			}
 #endif
 

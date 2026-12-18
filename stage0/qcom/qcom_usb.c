@@ -2215,7 +2215,9 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 			o = dbg_str(line, o,
 				    (version[0] != '\0') ? version : "unknown");
 			line[o] = '\0';
-			fb_reply("OKAY", line);
+			(void)fb_send_packet("INFO",
+					     (const uint8_t *)line, o);
+			fb_reply("OKAY", "");
 		}
 	} else if (len == 15U && cmd_is(buf, len, "oem installedos")) {
 		/* Read-only bootability check of peacock_boot: GPT, filesystem,
@@ -2227,7 +2229,11 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 		} else if (!mk_boot_linux_probe(lba)) {
 			fb_reply("FAIL", "no bootable os");
 		} else {
-			fb_reply("OKAY", "os-installed=yes");
+			(void)fb_send_packet(
+				"INFO",
+				(const uint8_t *)"os-installed=yes",
+				(uint32_t) (sizeof("os-installed=yes") - 1U));
+			fb_reply("OKAY", "");
 		}
 	} else if (cmd_is(buf, len, "oem ls")) {
 		/* Inventory peacock_boot without booting: "oem ls" lists the

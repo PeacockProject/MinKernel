@@ -954,13 +954,17 @@ static dwc3_trb_t g_ep3_trb __attribute__((aligned(64)));   /* ep3: bulk IN  */
 static uint8_t g_bulk_out_buf[BULK_MPS] __attribute__((aligned(64)));
 static uint8_t g_bulk_in_buf[BULK_MPS] __attribute__((aligned(64)));
 
-/* Fastboot download staging. 32 MiB at 0x52000000 sits exactly between the
- * initrd load area (0x50000000..0x52000000) and the FDT copy (0x54000000),
- * so it never collides with anything the boot path keeps live. Only the
- * recovery image is flashed from stage0; a full Android boot image is 21 MB
- * and the pseudo recovery region it lands in is 32 MiB. */
+/* Fastboot download staging. On daisy, 32 MiB at 0x52000000 sits exactly
+ * between the initrd load area (0x50000000..0x52000000) and the FDT copy
+ * (0x54000000). ginkgo's PRP image is ~38 MiB, so it stages in the free 64 MiB
+ * below the 0x5c000000 framebuffer. */
+#if defined(MK_SOC_MSM8953)
 #define FB_DOWNLOAD_ADDR 0x52000000UL
 #define FB_DOWNLOAD_MAX  (32U * 1024U * 1024U)
+#else
+#define FB_DOWNLOAD_ADDR 0x58000000UL
+#define FB_DOWNLOAD_MAX  (64U * 1024U * 1024U)
+#endif
 #define FB_SPARSE_MAGIC  0xED26FF3AU
 
 static uint32_t g_fb_download_expected;
@@ -1898,9 +1902,9 @@ static void fb_download_begin(uint32_t bytes)
 	g_fb_download_active = 1U;
 }
 
-/* Write the staged download to the pseudo recovery partition: boot_a plus the
- * profile's recovery offset. Sparse images are rejected rather than
- * misinterpreted -- PRP ships a plain Android boot image. */
+/* Write the staged download to the recovery region: daisy's pseudo region
+ * inside boot_a, or ginkgo's top-level recovery partition. Sparse images are
+ * rejected rather than misinterpreted -- PRP ships a plain Android boot image. */
 static void fb_flash_recovery(void)
 {
 	const uint8_t *src = (const uint8_t *)(uintptr_t)FB_DOWNLOAD_ADDR;
@@ -2047,11 +2051,12 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 		 * makes the host side unambiguous too. */
 		fb_reply("OKAY", "MinKernel");
 	} else if (cmd_is(buf, len, "getvar:serialno")) {
-		fb_reply("OKAY", "MinKernel-msm8953");
+		fb_reply("OKAY", STR_SERIAL);
 	} else if (cmd_is(buf, len, "getvar:max-download-size")) {
 		/* fastboot parses these as C integers: without the 0x prefix
 		 * "02000000" is decimal 2000000, and the host sparsifies the
-		 * image into 2 MB chunks. ABL answers 0x1fe00000; match it. */
+		 * image into 2 MB chunks. Report the staging buffer cap, not
+		 * ABL's much larger 0x1fe00000. */
 		char line[16];
 		uint32_t o;
 
@@ -2235,7 +2240,7 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 			fb_reply("OKAY", "see oem log");
 		}
 	} else if (cmd_is(buf, len, "oem wtest")) {
-		/* One-sector write/readback at the start of the pseudo recovery
+		/* One-sector write/readback at the start of the recovery
 		 * region. The PRP image overwrites this area anyway, so a failed
 		 * experiment cannot damage anything. Prints the card's R1 in the
 		 * log ring on failure. */

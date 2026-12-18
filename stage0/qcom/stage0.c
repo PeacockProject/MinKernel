@@ -206,9 +206,10 @@ int mk_find_boot_partition(uint64_t *out_lba)
 	return 0;
 }
 
-/* Look up a partition in the real (top-level) GPT only. The pseudo recovery
- * region is carved out of boot_a, so it needs the container's start and size,
- * not the nested Peacock table. */
+/* Look up a partition in the real (top-level) GPT only. The daisy recovery
+ * region is carved out of boot_a and needs the container's start and size;
+ * ginkgo's recovery partition also lives here, outside the nested Peacock
+ * table. */
 int mk_find_top_partition(const char *label, uint64_t *out_lba,
                           uint64_t *out_count)
 {
@@ -304,9 +305,22 @@ int mk_recovery_region(uint64_t *out_lba, uint64_t *out_size)
 	*out_size = size;
 	return 1;
 #else
-	(void)out_lba;
-	(void)out_size;
-	return 0;
+	uint64_t part_lba = 0ULL;
+	uint64_t part_count = 0ULL;
+
+	if (out_lba == 0 || out_size == 0) {
+		return 0;
+	}
+	if (!mk_find_top_partition("recovery", &part_lba, &part_count)) {
+		uart_puts_all("[mk] recovery: recovery partition not found\r\n");
+		return 0;
+	}
+	if (part_count > (UINT64_MAX / 512ULL)) {
+		return 0;
+	}
+	*out_lba = part_lba;
+	*out_size = part_count * 512ULL;
+	return 1;
 #endif
 }
 
@@ -628,7 +642,7 @@ static void wait_power_then_fastboot(void)
 	}
 }
 
-/* Boot the PRP Android boot image from the pseudo recovery region. On any
+/* Boot the PRP Android boot image from the recovery region. On any
  * failure, park with the POWER-to-fastboot hint. Does not return on success. */
 static void boot_recovery(uint64_t fdt_ptr)
 {

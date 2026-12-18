@@ -189,10 +189,12 @@ static inline uint8_t mmio_r8(unsigned long addr)
 {
 	return *(volatile uint8_t *)addr;
 }
+#if defined(MK_SOC_MSM8953)
 static inline uint16_t mmio_r16(unsigned long addr)
 {
 	return *(volatile uint16_t *)addr;
 }
+#endif
 static inline void mmio_w8(unsigned long addr, uint8_t v)
 {
 	*(volatile uint8_t *)addr = v;

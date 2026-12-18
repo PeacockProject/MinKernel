@@ -92,14 +92,15 @@ void mk_reset_psci(void);
 int mk_find_boot_partition(uint64_t *out_lba);
 void mk_bootinfo_dump(uint64_t boot_lba);
 
-/* Top-level GPT lookup. Used by the pseudo recovery partition, which lives
- * inside the real boot_a partition rather than in a table of its own. */
+/* Top-level GPT lookup. The recovery region lives outside the nested Peacock
+ * table: daisy carves its pseudo region out of boot_a, while ginkgo uses the
+ * real recovery partition. */
 int mk_find_top_partition(const char *label, uint64_t *out_lba,
                           uint64_t *out_count);
 
-/* Map the pseudo recovery partition to an absolute LBA and byte size.
- * Returns 0 when the device profile has no recovery region or boot_a cannot
- * hold it. */
+/* Map the recovery region to an absolute LBA and byte size: the profile's
+ * pseudo region inside boot_a when configured, otherwise the top-level
+ * recovery partition. Returns 0 when neither exists. */
 int mk_recovery_region(uint64_t *out_lba, uint64_t *out_size);
 
 /* --- console ring ---------------------------------------------------------

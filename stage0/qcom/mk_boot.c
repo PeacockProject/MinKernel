@@ -1819,10 +1819,10 @@ static int mk_boot_android_read(uint8_t *dst, uint64_t lba, uint32_t bytes)
 	return 1;
 }
 
-/* Boot an Android boot image (header v0) from the pseudo recovery region.
- * Only the kernel and ramdisk payloads are used; the image's load addresses
- * are Android conventions and the arm64 Image header's text_offset is what
- * actually decides placement. */
+/* Boot an Android boot image (v0/v1/v2 header layout) from the recovery
+ * region. Only the kernel and ramdisk payloads are used; the image's load
+ * addresses are Android conventions and the arm64 Image header's text_offset
+ * is what actually decides placement. */
 static int mk_boot_android_common(uint64_t fdt_ptr, uint64_t recovery_lba,
 				  uint64_t recovery_size, int dry_run)
 {

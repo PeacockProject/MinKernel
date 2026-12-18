@@ -63,7 +63,7 @@ int qcom_usb_boot_requested(void);
 const char *qcom_usb_boot_kernel_path(void);
 
 /* "oem recovery" / "reboot recovery" set this: the host asked for an immediate
- * boot of the PRP recovery image in the pseudo recovery region. */
+ * boot of the PRP recovery image from the recovery region. */
 int qcom_usb_recovery_requested(void);
 
 #endif /* QCOM_USB_H */

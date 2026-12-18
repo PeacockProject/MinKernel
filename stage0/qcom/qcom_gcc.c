@@ -101,7 +101,9 @@ int qcom_gcc_usb_enable(void)
 {
 	uint32_t i;
 	uint32_t val;
+#if defined(MK_SOC_MSM8953)
 	int failed = 0;
+#endif
 
 	uart_puts_all("[mk] gcc: powering USB island\r\n");
 
@@ -145,9 +147,13 @@ int qcom_gcc_usb_enable(void)
 	}
 
 	for (i = 0U; i < (sizeof(usb_branches) / sizeof(usb_branches[0])); i++) {
+#if defined(MK_SOC_MSM8953)
 		if (!branch_enable(&usb_branches[i])) {
 			failed = 1;
 		}
+#else
+		(void)branch_enable(&usb_branches[i]);
+#endif
 	}
 
 #if defined(MK_SOC_MSM8953)

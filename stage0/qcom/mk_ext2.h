@@ -29,6 +29,13 @@ int mk_ext2_open(uint64_t part_lba, mk_ext2_t *ctx);
 int mk_ext2_load_file(const mk_ext2_t *ctx, const char *path,
 		      uint8_t *dst, uint32_t dst_max);
 
+/*
+ * Stat a regular file by absolute path without reading its data.
+ * Returns 1 and stores the size in *out_size when the file exists.
+ */
+int mk_ext2_stat_file(const mk_ext2_t *ctx, const char *path,
+		      uint32_t *out_size);
+
 /* Diagnostic: print one directory's entries (name, inode, mode, size) to the
  * console. Not recursive; call again with a subdirectory path. */
 void mk_ext2_list_dir(const mk_ext2_t *ctx, const char *path);

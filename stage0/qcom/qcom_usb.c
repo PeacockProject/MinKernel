@@ -2196,6 +2196,39 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 		mk_stage0_storage_dump("now");
 		mk_stage0_storage_probe_card();
 		fb_reply("OKAY", "see oem log");
+	} else if (len == 16U && cmd_is(buf, len, "oem installedprp")) {
+		/* Report the PRP version marker at the end of the recovery
+		 * boot image. Read-only: never boots or writes. */
+		uint64_t lba = 0ULL;
+		uint64_t size = 0ULL;
+		char version[64];
+		char line[FB_RESPONSE_MAX];
+		uint32_t o = 0U;
+
+		if (!mk_recovery_region(&lba, &size)) {
+			fb_reply("FAIL", "recovery region unavailable");
+		} else if (!mk_boot_prp_probe(lba, size, version,
+					     (uint32_t) sizeof(version))) {
+			fb_reply("FAIL", "no prp");
+		} else {
+			o = dbg_str(line, o, "prp-version=");
+			o = dbg_str(line, o,
+				    (version[0] != '\0') ? version : "unknown");
+			line[o] = '\0';
+			fb_reply("OKAY", line);
+		}
+	} else if (len == 15U && cmd_is(buf, len, "oem installedos")) {
+		/* Read-only bootability check of peacock_boot: GPT, filesystem,
+		 * extlinux.conf, and the kernel/initrd it names. */
+		uint64_t lba = 0ULL;
+
+		if (!mk_find_boot_partition(&lba)) {
+			fb_reply("FAIL", "peacock_boot not found");
+		} else if (!mk_boot_linux_probe(lba)) {
+			fb_reply("FAIL", "no bootable os");
+		} else {
+			fb_reply("OKAY", "os-installed=yes");
+		}
 	} else if (cmd_is(buf, len, "oem ls")) {
 		/* Inventory peacock_boot without booting: "oem ls" lists the
 		 * root, "oem ls /mk-test" a subdirectory. Output goes to the

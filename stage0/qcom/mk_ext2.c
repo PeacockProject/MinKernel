@@ -730,6 +730,31 @@ int mk_ext2_open(uint64_t part_lba, mk_ext2_t *ctx)
 	return 1;
 }
 
+int mk_ext2_stat_file(const mk_ext2_t *ctx, const char *path,
+		      uint32_t *out_size)
+{
+	uint32_t ino;
+	uint8_t inode_buf[256];
+	uint16_t mode;
+
+	if (ctx == 0 || path == 0 || out_size == 0) {
+		return 0;
+	}
+	if (ctx->inode_size > sizeof(inode_buf)) {
+		return 0;
+	}
+	ino = e2_resolve_path(ctx, path);
+	if (ino == 0U || !e2_read_inode(ctx, ino, inode_buf)) {
+		return 0;
+	}
+	mode = e2_le16(inode_buf + INO_MODE);
+	if ((mode & 0xF000U) != 0x8000U) {   /* S_IFREG only */
+		return 0;
+	}
+	*out_size = e2_le32(inode_buf + INO_SIZE);
+	return 1;
+}
+
 int mk_ext2_load_file(const mk_ext2_t *ctx, const char *path,
 		      uint8_t *dst, uint32_t dst_max)
 {

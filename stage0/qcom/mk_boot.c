@@ -1917,6 +1917,143 @@ static int mk_boot_android_common(uint64_t fdt_ptr, uint64_t recovery_lba,
 	return dry_run ? s_boot_dryrun_ok : 0;
 }
 
+#define PRP_MARKER_MAGIC      "PRP-MARKER-1\n"
+#define PRP_MARKER_MAGIC_LEN  13U
+#define PRP_MARKER_SCAN       128U
+
+static int mk_boot_marker_prefix(const uint8_t *buf, const char *pfx,
+				 uint32_t n)
+{
+	uint32_t i;
+
+	for (i = 0U; i < n; i++) {
+		if (buf[i] != (uint8_t) pfx[i]) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+int mk_boot_prp_probe(uint64_t recovery_lba, uint64_t recovery_size,
+		      char *version, uint32_t version_max)
+{
+	uint8_t hdr[2048];
+	uint8_t tail[PRP_MARKER_SCAN];
+	uint32_t page_size;
+	uint32_t header_version;
+	uint32_t kernel_size;
+	uint32_t ramdisk_size;
+	uint32_t second_size;
+	uint64_t recovery_dtbo_size = 0ULL;
+	uint64_t dtb_size = 0ULL;
+	uint64_t image_end;
+	uint64_t avail;
+	uint32_t tail_len;
+	uint32_t i;
+	uint32_t vlen = 0U;
+	int ok = 0;
+
+	if (version != 0 && version_max > 0U) {
+		version[0] = '\0';
+	}
+	if (recovery_size < 2048ULL) {
+		return 0;
+	}
+	if (!mk_boot_android_read(hdr, recovery_lba, 2048U)) {
+		return 0;
+	}
+	if (le32_read(hdr) != 0x52444E41U ||
+	    le32_read(hdr + 4U) != 0x2144494FU) {
+		return 0;
+	}
+
+	page_size      = le32_read(hdr + 36U);
+	header_version = le32_read(hdr + 40U);
+	kernel_size    = le32_read(hdr + 8U);
+	ramdisk_size   = le32_read(hdr + 16U);
+	second_size    = le32_read(hdr + 24U);
+
+	if (page_size < 2048U || page_size > 65536U ||
+	    (page_size & (page_size - 1U)) != 0U) {
+		return 0;
+	}
+	if (header_version > 2U || kernel_size == 0U || ramdisk_size == 0U ||
+	    (uint64_t) kernel_size > recovery_size ||
+	    (uint64_t) ramdisk_size > recovery_size ||
+	    (uint64_t) second_size > recovery_size) {
+		return 0;
+	}
+	if (header_version == 1U) {
+		recovery_dtbo_size = (uint64_t) le32_read(hdr + 1632U);
+		if (recovery_dtbo_size > recovery_size) {
+			return 0;
+		}
+	} else if (header_version == 2U) {
+		dtb_size = (uint64_t) le32_read(hdr + 1648U);
+		if (dtb_size > recovery_size) {
+			return 0;
+		}
+	}
+
+	image_end = (uint64_t) page_size +
+		    (uint64_t) align_up_u32(kernel_size, page_size) +
+		    (uint64_t) align_up_u32(ramdisk_size, page_size) +
+		    (uint64_t) align_up_u32(second_size, page_size);
+	if (header_version == 1U) {
+		image_end += (uint64_t) align_up_u32(
+			(uint32_t) recovery_dtbo_size, page_size);
+	} else if (header_version == 2U) {
+		image_end += (uint64_t) align_up_u32(
+			(uint32_t) dtb_size, page_size);
+	}
+	if (image_end >= recovery_size) {
+		return 0;
+	}
+
+	avail     = recovery_size - image_end;
+	tail_len  = (avail < PRP_MARKER_SCAN) ? (uint32_t) avail
+					      : PRP_MARKER_SCAN;
+	if (tail_len < PRP_MARKER_MAGIC_LEN) {
+		return 0;
+	}
+	/* image_end is page aligned, so the footer starts on a sector. */
+	if (!mk_boot_android_read(tail,
+				  recovery_lba + (image_end / 512ULL),
+				  tail_len)) {
+		return 0;
+	}
+	if (!mk_boot_marker_prefix(tail, PRP_MARKER_MAGIC,
+				   PRP_MARKER_MAGIC_LEN)) {
+		return 0;
+	}
+
+	for (i = PRP_MARKER_MAGIC_LEN; i < tail_len && tail[i] != '\n'; i++) {
+		uint8_t c = tail[i];
+
+		if (c < 0x21U || c > 0x7EU) {
+			break;
+		}
+		if (version != 0 && version_max > 1U &&
+		    vlen + 1U < version_max) {
+			version[vlen] = (char) c;
+		}
+		vlen++;
+	}
+	if (i < tail_len && tail[i] == '\n' && vlen > 0U) {
+		ok = 1;
+	}
+	if (ok && version != 0 && version_max > 0U) {
+		if (vlen >= version_max) {
+			vlen = version_max - 1U;
+		}
+		version[vlen] = '\0';
+	} else if (version != 0 && version_max > 0U) {
+		version[0] = '\0';
+	}
+	/* The marker proves this is a PRP image even if its version is bad. */
+	return 1;
+}
+
 int mk_boot_android(uint64_t fdt_ptr, uint64_t recovery_lba,
 		    uint64_t recovery_size)
 {
@@ -1985,6 +2122,57 @@ void mk_bootinfo_dump(uint64_t boot_lba)
 	uart_puts_all("[mk] bootinfo: extlinux.conf follows\r\n");
 	uart_puts_all(s_conf_buf);
 	uart_puts_all("\r\n[mk] bootinfo: end\r\n");
+}
+
+/* Read-only check that peacock_boot holds a bootable Linux install: the same
+ * extlinux.conf parse and kernel/initrd presence + size limits the real boot
+ * path applies, without loading or decompressing payloads. */
+int mk_boot_linux_probe(uint64_t boot_lba)
+{
+	int n;
+	uint32_t kernel_size = 0U;
+	uint32_t initrd_size = 0U;
+
+	if (!mk_ext2_open(boot_lba, &s_ext2)) {
+		uart_puts_all("[mk] osprobe: ext2 open failed\r\n");
+		return 0;
+	}
+	n = mk_ext2_load_file(&s_ext2, "extlinux/extlinux.conf",
+			      (uint8_t *) s_conf_buf,
+			      sizeof(s_conf_buf) - 1U);
+	if (n <= 0) {
+		uart_puts_all("[mk] osprobe: extlinux.conf missing\r\n");
+		return 0;
+	}
+	s_conf_buf[n] = '\0';
+	if (!parse_extlinux(s_conf_buf, mk_strlen(s_conf_buf), &s_entry)) {
+		uart_puts_all("[mk] osprobe: extlinux parse failed\r\n");
+		return 0;
+	}
+	uart_puts_all("[mk] osprobe: kernel=");
+	uart_puts_all(s_entry.kernel);
+	uart_puts_all(" initrd=");
+	uart_puts_all(s_entry.initrd);
+	uart_puts_all("\r\n");
+
+	if (s_entry.kernel[0] == '\0' ||
+	    !mk_ext2_stat_file(&s_ext2, s_entry.kernel, &kernel_size) ||
+	    kernel_size == 0U || kernel_size > MK_GZIP_MAX_SIZE) {
+		uart_puts_all("[mk] osprobe: kernel missing or too large\r\n");
+		return 0;
+	}
+	if (s_entry.initrd[0] == '\0' ||
+	    !mk_ext2_stat_file(&s_ext2, s_entry.initrd, &initrd_size) ||
+	    initrd_size == 0U || initrd_size > MK_INITRD_MAX_SIZE) {
+		uart_puts_all("[mk] osprobe: initrd missing or too large\r\n");
+		return 0;
+	}
+	uart_puts_all("[mk] osprobe: bootable kernel=0x");
+	uart_puthex64_all((uint64_t) kernel_size);
+	uart_puts_all(" initrd=0x");
+	uart_puthex64_all((uint64_t) initrd_size);
+	uart_puts_all("\r\n");
+	return 1;
 }
 
 void mk_boot_linux_override_kernel(uint64_t fdt_ptr, uint64_t boot_lba,

@@ -34,6 +34,24 @@ int mk_boot_android(uint64_t fdt_ptr, uint64_t recovery_lba,
 		    uint64_t recovery_size);
 int mk_boot_android_dryrun(uint64_t fdt_ptr, uint64_t recovery_lba,
 			   uint64_t recovery_size);
+
+/* Read-only probes for the USB console. Neither boots or decompresses
+ * anything, so a missing/incomplete install cannot park the phone.
+ *
+ * mk_boot_prp_probe computes the Android boot image end from the header and
+ * looks for the PRP marker footer appended by PRP/scripts/build-bootimg.sh.
+ * Returns 1 when the marker is present and copies its version into version
+ * (an empty string when the marker's version line is malformed). Returns 0
+ * when no valid image + marker is found.
+ *
+ * mk_boot_linux_probe checks peacock_boot for extlinux.conf plus the kernel
+ * and initrd it names, using the same size limits as a real boot. Returns 1
+ * when a bootable Linux install is present.
+ */
+int mk_boot_prp_probe(uint64_t recovery_lba, uint64_t recovery_size,
+		      char *version, uint32_t version_max);
+int mk_boot_linux_probe(uint64_t boot_lba);
+
 void mk_stage0_display_restore_for_linux(void);
 void mk_stage0_msdc_snapshot_lk_state(void);
 void mk_stage0_msdc_restore_for_linux(void);

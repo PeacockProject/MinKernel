@@ -2204,16 +2204,19 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 		char version[64];
 		char line[FB_RESPONSE_MAX];
 		uint32_t o = 0U;
+		int probe;
 
-		if (!mk_recovery_region(&lba, &size)) {
-			fb_reply("FAIL", "recovery region unavailable");
-		} else if (!mk_boot_prp_probe(lba, size, version,
-					     (uint32_t) sizeof(version))) {
+		probe = mk_recovery_region(&lba, &size)
+			? mk_boot_prp_probe(lba, size, version,
+					    (uint32_t) sizeof(version))
+			: 0;
+		if (probe == 0) {
 			fb_reply("FAIL", "no prp");
 		} else {
 			o = dbg_str(line, o, "prp-version=");
 			o = dbg_str(line, o,
-				    (version[0] != '\0') ? version : "unknown");
+				    (probe == 1 && version[0] != '\0')
+					    ? version : "invalid");
 			line[o] = '\0';
 			(void)fb_send_packet("INFO",
 					     (const uint8_t *)line, o);

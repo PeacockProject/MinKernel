@@ -2022,6 +2022,8 @@ int mk_boot_prp_probe(uint64_t recovery_lba, uint64_t recovery_size,
 				  tail_len)) {
 		return 0;
 	}
+	/* An untouched recovery image has no marker at image_end: it is not
+	 * a PRP image. Anything after this point did match the magic. */
 	if (!mk_boot_marker_prefix(tail, PRP_MARKER_MAGIC,
 				   PRP_MARKER_MAGIC_LEN)) {
 		return 0;
@@ -2050,8 +2052,10 @@ int mk_boot_prp_probe(uint64_t recovery_lba, uint64_t recovery_size,
 	} else if (version != 0 && version_max > 0U) {
 		version[0] = '\0';
 	}
-	/* The marker proves this is a PRP image even if its version is bad. */
-	return 1;
+	/* 1: PRP marker with a readable version; 2: marker present but the
+	 * version line is malformed. The caller reports 2 explicitly so a
+	 * corrupt version marker is never confused with a bare "installed". */
+	return ok ? 1 : 2;
 }
 
 int mk_boot_android(uint64_t fdt_ptr, uint64_t recovery_lba,

@@ -40,9 +40,10 @@ int mk_boot_android_dryrun(uint64_t fdt_ptr, uint64_t recovery_lba,
  *
  * mk_boot_prp_probe computes the Android boot image end from the header and
  * looks for the PRP marker footer appended by PRP/scripts/build-bootimg.sh.
- * Returns 1 when the marker is present and copies its version into version
- * (an empty string when the marker's version line is malformed). Returns 0
- * when no valid image + marker is found.
+ * Returns 1 when the marker is present and its version was copied into
+ * version, 2 when the marker is present but the version line is malformed
+ * (version is set to an empty string), and 0 when no valid image + marker is
+ * found.
  *
  * mk_boot_linux_probe checks peacock_boot for extlinux.conf plus the kernel
  * and initrd it names, using the same size limits as a real boot. Returns 1

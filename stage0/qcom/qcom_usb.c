@@ -19,15 +19,8 @@
  *   ID (0x5533xxxx) and the block is alive, or it returns garbage and we know we
  *   own the whole clock/PHY bring-up.
  *
- * CACHE COHERENCY. The D-cache IS ON here — ABL is UEFI and hands over with
- * MMU and caches enabled (qcom_fb.c had to add dc civac for exactly this).
- * Every structure the controller touches by DMA — event buffer, TRBs, setup
- * and data buffers — is plain cacheable memory, so it MUST be cleaned before
- * the controller reads it and invalidated before we read what it wrote.
- * Linux sidesteps all of this with dma_alloc_coherent (core.c:502,
- * gadget.c:4708). Without it the controller reads a stale TRB, picks up a
- * garbage buffer address, and its DMA write aborts — which lands in ABL's
- * exception vectors and kills the CPU outright.
+ * entry.S disables the data cache before USB starts. DMA buffers use
+ * physical addresses and the barriers in dma_clean/dma_inval below.
  *
  * NOTE: reads are NOT safe on an unpowered block. The first version of this
  * file probed GSNPSID before touching the clock controller and hung the phone —
@@ -950,7 +943,13 @@ static dwc3_trb_t g_ep3_trb __attribute__((aligned(64)));   /* ep3: bulk IN  */
 /* Fastboot commands are at most 64 bytes, but a bulk OUT transfer must be a
  * multiple of the 512-byte max packet or the core reports a short-packet
  * error, so the receive buffer is one full packet. */
-#define BULK_MPS        512U
+#define BULK_MPS 512U
+#define FB_DOWNLOAD_CHUNK (64U * 1024U)
+
+static struct {
+	uint8_t *buf;
+	uint32_t size;
+} g_bulk_out;
 static uint8_t g_bulk_out_buf[BULK_MPS] __attribute__((aligned(64)));
 static uint8_t g_bulk_in_buf[BULK_MPS] __attribute__((aligned(64)));
 
@@ -965,6 +964,8 @@ static uint8_t g_bulk_in_buf[BULK_MPS] __attribute__((aligned(64)));
 #define FB_DOWNLOAD_ADDR 0x58000000UL
 #define FB_DOWNLOAD_MAX  (64U * 1024U * 1024U)
 #endif
+_Static_assert(FB_DOWNLOAD_ADDR % BULK_MPS == 0U &&
+               FB_DOWNLOAD_MAX % BULK_MPS == 0U, "unaligned download region");
 #define FB_SPARSE_MAGIC  0xED26FF3AU
 
 static uint32_t g_fb_download_expected;
@@ -1152,6 +1153,11 @@ static void queue_trb(uint32_t ep, dwc3_trb_t *trb, const void *buf,
 	 * the next STARTTRANSFER. Relying on however many microseconds the UART
 	 * happened to burn is not a design; this is.
 	 */
+	/* Limit the enumeration delay to control transfers on Daisy.
+	 * Preserve the original timing on other SoCs. */
+#if defined(MK_SOC_MSM8953)
+	if (ep < 2U)
+#endif
 	{
 		volatile uint32_t spin;
 		for (spin = 0U; spin < 3000U; spin++) {
@@ -1440,11 +1446,27 @@ static void ep0_complete_status(void)
 	ep0_out_start();
 }
 
-/* Arm a bulk OUT transfer so the host's next fastboot command has somewhere to
- * land. Re-armed after every completed command. */
+/* Commands use scratch. During a download let DWC3 fill the staging
+ * region directly, up to 128 packets per completion. DWC3 OUT lengths
+ * must span whole packets. Rounding the last request up stays inside
+ * FB_DOWNLOAD_MAX because the start and capacity are packet aligned.
+ * If a short packet leaves an unaligned offset, fall back to scratch. */
 static void bulk_out_arm(void)
 {
-	queue_trb(2U, &g_ep2_trb, g_bulk_out_buf, BULK_MPS, TRBCTL_NORMAL);
+	g_bulk_out.buf = g_bulk_out_buf;
+	g_bulk_out.size = BULK_MPS;
+#if defined(MK_SOC_MSM8953)
+	if (g_fb_download_active != 0U &&
+	    g_fb_download_received % BULK_MPS == 0U) {
+		uint32_t left = g_fb_download_expected - g_fb_download_received;
+
+		g_bulk_out.buf = (uint8_t *)(uintptr_t)FB_DOWNLOAD_ADDR +
+		                 g_fb_download_received;
+		g_bulk_out.size = left >= FB_DOWNLOAD_CHUNK ? FB_DOWNLOAD_CHUNK :
+		                  (left + BULK_MPS - 1U) & ~(BULK_MPS - 1U);
+	}
+#endif
+	queue_trb(2U, &g_ep2_trb, g_bulk_out.buf, g_bulk_out.size, TRBCTL_NORMAL);
 }
 
 void qcom_usb_bulk_send(const void *buf, uint32_t len);
@@ -1989,8 +2011,11 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 			fb_reply("FAIL", "download overrun");
 			return;
 		}
-		mk_memcpy((uint8_t *)(uintptr_t)FB_DOWNLOAD_ADDR +
-			  g_fb_download_received, buf, len);
+		/* Only the scratch path still needs a CPU copy. */
+		if (buf == g_bulk_out_buf) {
+			mk_memcpy((uint8_t *)(uintptr_t)FB_DOWNLOAD_ADDR +
+			          g_fb_download_received, buf, len);
+		}
 		g_fb_download_received += len;
 		pet_wdt();
 		if (g_fb_download_received == g_fb_download_expected) {
@@ -2528,6 +2553,9 @@ void qcom_usb_handle_event(uint32_t evt)
 			 * usable. Leaving g_bulk_ready set would skip the
 			 * re-init and arm transfers on dead endpoints. */
 			g_bulk_ready = 0U;
+			g_fb_download_active = 0U;
+			g_fb_download_zlp = 0U;
+			g_fb_download_staged = 0U;
 			g_xfer_active[2] = 0U;
 			g_xfer_active[3] = 0U;
 			/* Always rebuild SETUP after bus reset. Do NOT clear
@@ -2610,15 +2638,27 @@ void qcom_usb_handle_event(uint32_t evt)
 				ep0_complete_status();
 			}
 		} else if (ep == 2U) {
-			/* Bulk OUT complete: a fastboot command arrived. TRB
-			 * size counts DOWN from the requested length, so the
-			 * byte count is what was not transferred subtracted
-			 * from the buffer size. */
+			/* The controller replaces the queued length with the
+			 * residual. Ignore stale completions after a bus reset. */
+			uint32_t residual;
 			uint32_t got;
 
+			if (g_bulk_ready == 0U) {
+				return;
+			}
 			dma_inval(&g_ep2_trb, sizeof(g_ep2_trb));
-			dma_inval(g_bulk_out_buf, BULK_MPS);
-			got = BULK_MPS - (g_ep2_trb.size & 0xFFFFFFU);
+			residual = g_ep2_trb.size & 0xFFFFFFU;
+			if (residual > g_bulk_out.size ||
+			    (status & DEPEVT_STATUS_BUSERR) != 0U) {
+				g_fb_download_active = 0U;
+				g_fb_download_staged = 0U;
+				g_fb_download_zlp = 0U;
+				fb_reply("FAIL", "USB receive error");
+				bulk_out_arm();
+				return;
+			}
+			got = g_bulk_out.size - residual;
+			dma_inval(g_bulk_out.buf, got);
 			/* One log line per command is useful; one per 512-byte
 			 * packet during a 21 MB download is tens of thousands of
 			 * UART writes, slow enough to stall the transfer. */
@@ -2627,7 +2667,7 @@ void qcom_usb_handle_event(uint32_t evt)
 				uart_put_hex64(got);
 				uart_puts_all("\r\n");
 			}
-			qcom_usb_bulk_rx(g_bulk_out_buf, got);
+			qcom_usb_bulk_rx(g_bulk_out.buf, got);
 			bulk_out_arm();
 		} else if (ep == 3U) {
 			uart_puts_all("[mk] usb: bulk IN done\r\n");

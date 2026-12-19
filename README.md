@@ -65,3 +65,27 @@ stage0/aarch64/          — baremetal aarch64 source (the actual bootloader)
 devices/                 — per-device profiles and boot image layouts
 tools/                   — pack-bootimg.sh
 ```
+
+### Daisy MinKernel updates
+
+Starting with 0.0.22, daisy exposes a dedicated fastboot target for an
+uncompressed daisy MinKernel boot image. Use a verified release image.
+PeacockGUI checks the signed catalog and image. The device checks the
+layout, device marker and CRC for transfer errors, then reads back the
+written sectors. The CRC does not authenticate the sender.
+
+```sh
+fastboot getvar minkernel-version
+fastboot flash minkernel mk-daisy-boot.img
+fastboot getvar minkernel-version
+fastboot reboot
+fastboot getvar version-bootloader
+```
+
+Run each command only after the preceding one succeeds. Keep power and USB
+connected through the write. If it fails, stay in fastboot and retry with a
+known good image. Only the image-length prefix of boot_a may be written,
+bounded by the 8 MiB offset where PRP starts. The installed version changes
+after successful readback. The running bootloader version changes on reboot.
+Older builds need a first upgrade through Xiaomi fastboot. The standard
+fastboot protocol version remains 0.4.

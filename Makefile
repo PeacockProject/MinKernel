@@ -43,6 +43,9 @@ ifeq ($(SOC),qcom)
 SOC_FAMILY ?= sm6125
 ifeq ($(SOC_FAMILY),msm8953)
 QCOM_SOC_CPPFLAGS := -DMK_SOC_MSM8953=1
+ifeq ($(DEVICE),daisy)
+QCOM_SOC_CPPFLAGS += -DMK_DAISY_VERSION=\"$(MK_DAISY_VERSION)\"
+endif
 QCOM_UART_OBJ := qcom_uart_blsp.o
 # Same dwc3 gadget as SM6125; only the clock/PHY bring-up differs.
 QCOM_USB_OBJ := qcom_usb.o
@@ -289,6 +292,9 @@ stage0-kpayload: $(STAGE0_KPAYLOAD_ELF) $(STAGE0_KPAYLOAD_BIN) $(STAGE0_KPAYLOAD
 
 bootimg-nokernel: $(BOOTIMG_STAGE0) | $(BOOTIMG_OUT_DIR)
 	$(PACK_BOOTIMG) --device "$(DEVICE)" --kernel "$(BOOTIMG_KERNEL_PAYLOAD)" --out "$(BOOTIMG_NOKERNEL)"
+ifeq ($(DEVICE),daisy)
+	python3 tools/seal-daisy.py "$(BOOTIMG_NOKERNEL)" "$(MK_DAISY_VERSION)"
+endif
 	@echo "bootimg-nokernel: $(BOOTIMG_NOKERNEL)"
 
 $(STAGE0_OUT_DIR)/kernel_payload.o: $(STAGE0_DIR)/kernel_payload.S | $(STAGE0_OUT_DIR)
@@ -397,6 +403,10 @@ clean:
 # rules are enough — and keeping them inside this guard means nothing here can
 # change how the MediaTek image is built.
 ifeq ($(SOC),qcom)
+
+ifeq ($(DEVICE),daisy)
+$(STAGE0_OUT_DIR)/entry.o $(STAGE0_OUT_DIR)/qcom_usb.o: $(DEVICE_PROFILE_MK)
+endif
 
 QCOM_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin \
 	-fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror \

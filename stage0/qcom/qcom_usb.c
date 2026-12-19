@@ -1903,7 +1903,6 @@ static void fb_download_begin(uint32_t bytes)
 
 	g_fb_download_expected = bytes;
 	g_fb_download_received = 0U;
-	g_fb_download_staged = 0U;
 	g_fb_download_zlp = 0U;
 
 	for (shift = 28U; shift <= 28U; shift -= 4U) {
@@ -1923,6 +1922,108 @@ static void fb_download_begin(uint32_t bytes)
 	}
 	g_fb_download_active = 1U;
 }
+
+#ifdef MK_DAISY_VERSION
+/* Only the boot_a prefix belongs to stage0. The remainder contains PRP.
+ * Validate the complete staged image before the first storage command. */
+#define MK_PAGE 2048U
+#define MK_VERSION_OFFSET (MK_PAGE + 72U)
+static char installed_version[16] = MK_DAISY_VERSION;
+
+static int valid_version(const uint8_t *v)
+{
+	unsigned dots = 0, digits = 0;
+
+	for (unsigned i = 0; i < sizeof(installed_version); ++i) {
+		if (v[i] >= '0' && v[i] <= '9') {
+			digits++;
+		} else if (v[i] == '.' && digits) {
+			dots++;
+			digits = 0;
+		} else {
+			return !v[i] && dots == 2 && digits;
+		}
+	}
+	return 0;
+}
+
+_Static_assert(MK_DEVICE_RECOVERY_OFFSET == 0x00800000U, "check daisy update layout");
+
+static int daisy_image_valid(const uint8_t *src, uint32_t size)
+{
+	uint32_t kernel, dtb, i, bit;
+	uint32_t crc = UINT32_MAX;
+
+	if (size < 3U * MK_PAGE || size > MK_DEVICE_RECOVERY_OFFSET ||
+	    size % MK_PAGE || !cmd_is(src, size, "ANDROID!") ||
+	    le32_read(src + 36) != MK_PAGE || le32_read(src + 40) != 0U ||
+	    le32_read(src + 12) != 0x80008000U || le32_read(src + 16) != 1U ||
+	    le32_read(src + 24) != 0U ||
+	    le32_read(src + MK_PAGE + 56) != 0x644d5241U ||
+	    !cmd_is(src + MK_PAGE + 64, 8U, "MKDSYv1:") ||
+	    !valid_version(src + MK_VERSION_OFFSET))
+		return 0;
+	kernel = le32_read(src + 8);
+	dtb = le32_read(src + MK_PAGE + 44);
+	if (kernel <= size - 3U * MK_PAGE || kernel > size - 2U * MK_PAGE ||
+	    dtb < 96U || dtb > kernel - 40U ||
+	    le32_read(src + MK_PAGE + dtb) != 0xedfe0dd0U)
+		return 0;
+	/* CRC32 covers the header, payload and padding, with its slot zeroed. */
+	for (i = 0; i < size; ++i) {
+		if (i < MK_PAGE - 4U || i >= MK_PAGE)
+			crc ^= src[i];
+		for (bit = 0; bit < 8U; ++bit)
+			crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));
+		if ((i & 0xffffU) == 0U)
+			pet_wdt();
+	}
+	return ~crc == le32_read(src + MK_PAGE - 4U);
+}
+
+static void fb_flash_minkernel(void)
+{
+	const uint8_t *src = (const uint8_t *)(uintptr_t)FB_DOWNLOAD_ADDR;
+	uint32_t size = g_fb_download_staged;
+	uint64_t lba, count;
+	static uint8_t verify[4096] __attribute__((aligned(64)));
+
+	g_fb_download_staged = 0U;
+	if (!daisy_image_valid(src, size)) {
+		fb_reply("FAIL", "invalid daisy MinKernel image or checksum");
+		return;
+	}
+	if (!mk_find_top_partition("boot_a", &lba, &count) || lba == 0 ||
+	    count < (MK_DEVICE_RECOVERY_OFFSET + MK_DEVICE_RECOVERY_SIZE) / 512ULL ||
+	    lba > UINT64_MAX - count) {
+		fb_reply("FAIL", "invalid boot_a layout");
+		return;
+	}
+	if (!mk_stage0_storage_write_sectors(lba, src, size / 512U) ||
+	    !mk_stage0_storage_flush()) {
+		fb_reply("FAIL", "MinKernel write failed; do not reboot");
+		return;
+	}
+	for (uint32_t off = 0; off < size; off += sizeof(verify)) {
+		uint32_t n = size - off;
+		if (n > sizeof(verify))
+			n = sizeof(verify);
+		if (!mk_stage0_storage_read_sectors(lba + off / 512U, verify, n / 512U)) {
+			fb_reply("FAIL", "MinKernel readback failed; do not reboot");
+			return;
+		}
+		for (uint32_t j = 0; j < n; ++j) {
+			if (verify[j] != src[off + j]) {
+				fb_reply("FAIL", "MinKernel mismatch; do not reboot");
+				return;
+			}
+		}
+		pet_wdt();
+	}
+	mk_memcpy((uint8_t *)installed_version, src + MK_VERSION_OFFSET, sizeof(installed_version));
+	fb_reply("OKAY", "");
+}
+#endif
 
 /* Write the staged download to the recovery region: daisy's pseudo region
  * inside boot_a, or ginkgo's top-level recovery partition. Sparse images are
@@ -2064,6 +2165,24 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 		uart_puts_all("\"\r\n");
 	}
 
+	#ifdef MK_DAISY_VERSION
+	if (cmd_is(buf, len, "getvar:minkernel-version")) {
+		fb_reply("OKAY", installed_version);
+	} else if (cmd_is(buf, len, "getvar:version-bootloader")) {
+		fb_reply("OKAY", MK_DAISY_VERSION);
+	} else if (cmd_is(buf, len, "getvar:minkernel-device")) {
+		fb_reply("OKAY", "daisy");
+	} else if (cmd_is(buf, len, "getvar:partition-size:minkernel")) {
+		fb_reply("OKAY", "0x00800000");
+	} else if (cmd_is(buf, len, "getvar:partition-type:minkernel")) {
+		fb_reply("OKAY", "raw");
+	} else if (cmd_is(buf, len, "getvar:has-slot:minkernel") ||
+	           cmd_is(buf, len, "getvar:is-logical:minkernel")) {
+		fb_reply("OKAY", "no");
+	} else if (len == sizeof("flash:minkernel") - 1U && cmd_is(buf, len, "flash:minkernel")) {
+		fb_flash_minkernel();
+	} else
+#endif
 	if (cmd_is(buf, len, "getvar:version")) {
 		fb_reply("OKAY", "0.4");
 	} else if (cmd_is(buf, len, "getvar:product")) {
@@ -2120,6 +2239,7 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 		uint32_t off = 9U;
 		uint32_t bytes = 0U;
 
+		g_fb_download_staged = 0U;
 		if (!parse_hex_token(buf, len, &off, &bytes)) {
 			fb_reply("FAIL", "bad download size");
 		} else {
@@ -2128,7 +2248,7 @@ void qcom_usb_bulk_rx(const uint8_t *buf, uint32_t len)
 	} else if (len == 14U && cmd_is(buf, len, "flash:recovery")) {
 		fb_flash_recovery();
 	} else if (cmd_is(buf, len, "flash:")) {
-		fb_reply("FAIL", "only recovery is flashable from stage0");
+		fb_reply("FAIL", "unsupported stage0 flash target");
 	} else if (cmd_is(buf, len, "erase:recovery")) {
 		/* Nothing to erase: an empty region fails the ANDROID! magic
 		 * check and the menu falls back to fastboot. Report success so

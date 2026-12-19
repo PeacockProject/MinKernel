@@ -1,4 +1,5 @@
 DEVICE_NAME := daisy
+MK_DAISY_VERSION := 0.0.22
 SOC_FAMILY := msm8953
 
 # Runtime defaults for the Qualcomm chainloader. stage0/qcom looks up the

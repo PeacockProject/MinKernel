@@ -7,8 +7,10 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import zlib
+from unicorn.arm64_const import UC_ARM64_REG_X1, UC_ARM64_REG_X2
 
-from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_MEM_READ
+from unicorn import UC_HOOK_CODE, Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_MEM_READ
 from unicorn.arm64_const import UC_ARM64_REG_SP, UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_X0
 
 STAGE = Path("out/stage0/mk-stage0")
@@ -57,7 +59,7 @@ def call(name, arg=0):
     cpu.reg_write(UC_ARM64_REG_SP, symbols["__mk_stack_top"])
     cpu.reg_write(UC_ARM64_REG_LR, STOP)
     cpu.reg_write(UC_ARM64_REG_X0, arg)
-    cpu.emu_start(symbols[name], STOP, count=100000)
+    cpu.emu_start(symbols[name], STOP, count=100000000)
     assert cpu.reg_read(UC_ARM64_REG_PC) == STOP, name
 
 
@@ -130,3 +132,86 @@ assert replies == [b"FAILdata too large"]
 if len(sys.argv) == 2:
     check(Path(sys.argv[1]).read_bytes())
 print("Daisy USB download tests passed")
+
+# Model eMMC separately from DRAM. Only the exact boot image may be written.
+
+image = Path("out/bootimg/mk-daisy-boot.img").read_bytes()
+version = image[2120:2136].split(b"\0")[0]
+boot = 0x12400
+writes = []
+disk = bytearray(len(image))
+fault = None
+
+
+def storage(cpu, address, length, name):
+    a, b, n = (cpu.reg_read(reg) for reg in
+               (UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2))
+    if name == "mk_find_top_partition":
+        assert cpu.mem_read(a, 7) == b"boot_a\0"
+        cpu.mem_write(b, struct.pack("<Q", boot))
+        cpu.mem_write(n, struct.pack("<Q", 1 if fault == "short" else 131072))
+    elif name != "mk_stage0_storage_flush":
+        start = (a - boot) * 512
+        end = start + n * 512
+        assert 0 <= start < end <= len(image) <= 8 << 20
+        if name == "mk_stage0_storage_write_sectors":
+            writes.append((a, n))
+            disk[start:end] = cpu.mem_read(b, n * 512)
+        else:
+            cpu.mem_write(b, bytes(disk[start:end]))
+            if fault == "corrupt":
+                cpu.mem_write(b, b"!")
+    cpu.reg_write(UC_ARM64_REG_X0, int(fault != name))
+    cpu.reg_write(UC_ARM64_REG_PC, cpu.reg_read(UC_ARM64_REG_LR))
+
+
+for fn in ("mk_find_top_partition", "mk_stage0_storage_write_sectors",
+           "mk_stage0_storage_read_sectors", "mk_stage0_storage_flush"):
+    cpu.hook_add(UC_HOOK_CODE, storage, fn, begin=symbols[fn], end=symbols[fn])
+
+
+def command(cmd, expect):
+    replies.clear()
+    receive(cmd)
+    assert len(replies) == 1 and replies[0].startswith(expect), (cmd, replies)
+
+
+flash = b"flash:minkernel"
+command(b"getvar:version", b"OKAY0.4")
+command(b"getvar:minkernel-version", b"OKAY" + version)
+command(b"getvar:partition-size:minkernel", b"OKAY0x00800000")
+command(flash, b"FAIL")
+for invalid in (image[:4096], image[:-512], image[:-1] + b"!", bytes(8389120)):
+    check(invalid)
+    command(flash, b"FAIL")
+wrong = bytearray(image)
+wrong[2112:2120] = b"NOTDAISY"
+wrong[2044:2048] = bytes(4)
+struct.pack_into("<I", wrong, 2044, zlib.crc32(wrong))
+check(bytes(wrong))
+command(flash, b"FAIL")
+check(image)
+command(b"download:02000001", b"FAIL")
+command(flash, b"FAIL")
+check(image)
+command(b"flash:boot_a", b"FAIL")
+command(flash + b"_a", b"FAIL")
+fault = "short"
+command(flash, b"FAIL")
+assert not writes
+for fault in ("mk_stage0_storage_write_sectors", "mk_stage0_storage_flush",
+              "mk_stage0_storage_read_sectors", "corrupt"):
+    check(image)
+    command(flash, b"FAIL")
+fault = None
+updated = bytearray(image)
+updated[2120:2136] = b"1.2.345".ljust(16, b"\0")
+updated[2044:2048] = bytes(4)
+struct.pack_into("<I", updated, 2044, zlib.crc32(updated))
+check(bytes(updated))
+command(flash, b"OKAY")
+assert disk == updated
+command(flash, b"FAIL")
+command(b"getvar:minkernel-version", b"OKAY1.2.345")
+command(b"getvar:version-bootloader", b"OKAY" + version)
+print("Daisy self-update and readback tests passed")

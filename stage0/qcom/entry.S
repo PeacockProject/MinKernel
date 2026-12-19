@@ -31,6 +31,12 @@ _start:
 	.word 0x644d5241		/* magic "ARM\x64" */
 	.word 0				/* res5        */
 
+#ifdef MK_DAISY_VERSION
+    /* The entry branch skips this record at Image+64. */
+    .ascii "MKDSYv1:"
+    .asciz MK_DAISY_VERSION
+    .balign 16
+#endif
 .Lentry:
 #ifdef MK_BOOT_PAINT_TEST
 	/* Debug-only: paint the candidate framebuffer window white, hold, then

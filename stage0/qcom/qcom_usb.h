@@ -48,10 +48,8 @@ void qcom_usb_handle_event(uint32_t evt);
 
 uint32_t qcom_usb_cmd_count(void);
 
-/* Non-zero once the host has sent SET_CONFIGURATION and the bulk pair is live.
- * This is the "enumeration is over" signal: control transfers are done, so the
- * USB window can hand the device over to the menu without stranding it behind
- * a key press. */
+/* Hand off to the menu only after EP0 has completed the status stage,
+ * rearmed SETUP and remained idle through the enumeration grace period. */
 int qcom_usb_bulk_ready(void);
 
 /* Fastboot "oem boot" set this: the host asked for an immediate extlinux

@@ -860,6 +860,7 @@ uint32_t qcom_usb_link_state(void)
 #define DEPCMD_CMDACT           (1U << 10)
 #define DEPCMD_SETEPCONFIG      0x01U
 #define DEPCMD_SETTRANSFRESOURCE 0x02U
+#define DEPCMD_SETSTALL         0x04U
 #define DEPCMD_STARTTRANSFER    0x06U
 #define DEPCMD_DEPSTARTCFG      0x09U
 #define DEPCMD_STATUS(x)        (((x) >> 12) & 0xFU)
@@ -976,6 +977,10 @@ static uint8_t  g_fb_download_active;
 static uint8_t  g_fb_download_zlp;
 static volatile uint8_t g_recovery_request;
 static uint8_t g_bulk_ready;
+/* A configured bulk pair does not imply completion of the EP0 status
+ * transaction. Keep polling through follow-up Windows descriptor requests. */
+static uint32_t g_ep0_quiet_polls;
+#define EP0_SETTLE_POLLS 65536U
 static uint8_t g_ep0_trb_pad[48] __attribute__((used));
 static uint8_t g_setup_buf[64] __attribute__((aligned(64)));
 static uint8_t g_ep0_data[256] __attribute__((aligned(64)));
@@ -1304,7 +1309,22 @@ static void ep0_handle_setup(void)
 
 	len = mk_os_descriptor(bmreq, breq, wval,
 			g_setup_buf[4] | (g_setup_buf[5] << 8), &src);
-	if (!len && breq == 6U) {                       /* GET_DESCRIPTOR */
+	if (len != 0U) {
+		/* Microsoft OS descriptor selected above. */
+	} else if (bmreq == 0x80U && breq == 8U) { /* GET_CONFIGURATION */
+		g_ep0_data[0] = g_bulk_ready;
+		src = g_ep0_data;
+		len = 1U;
+	} else if (bmreq == 0x81U && breq == 10U) { /* GET_INTERFACE */
+		g_ep0_data[0] = 0U;
+		src = g_ep0_data;
+		len = 1U;
+	} else if (bmreq >= 0x80U && bmreq <= 0x82U && breq == 0U) {
+		/* GET_STATUS: bus-powered, no remote wakeup or halted pipes. */
+		g_ep0_data[0] = g_ep0_data[1] = 0U;
+		src = g_ep0_data;
+		len = 2U;
+	} else if (bmreq == 0x80U && breq == 6U) { /* GET_DESCRIPTOR */
 		uint8_t type = (uint8_t)(wval >> 8);
 		if (type == 1U) {
 			src = DEV_DESC;
@@ -1322,7 +1342,7 @@ static void ep0_handle_setup(void)
 				len = slen;
 			}
 		}
-	} else if (breq == 5U) {                /* SET_ADDRESS */
+	} else if (bmreq == 0U && breq == 5U) {                /* SET_ADDRESS */
 		/* Program DCFG NOW, on the SETUP -- not after the status stage.
 		 *
 		 * This is what dwc3_ep0_set_address() does (ep0.c): the address
@@ -1341,7 +1361,7 @@ static void ep0_handle_setup(void)
 		uart_puts_all("[mk] usb: addr now 0x");
 		uart_put_hex64(wval & 0x7FU);
 		uart_puts_all("\r\n");
-	} else if (breq == 9U) {                /* SET_CONFIGURATION */
+	} else if (bmreq == 0U && breq == 9U) {                /* SET_CONFIGURATION */
 		/* Bring the bulk pair up here, before the status stage. The
 		 * host may start sending a fastboot command as soon as it sees
 		 * status complete, so the OUT transfer has to be armed first. */
@@ -1353,7 +1373,14 @@ static void ep0_handle_setup(void)
 		}
 	}
 
-	if (g_three_stage != 0U && src != 0 && g_ep0_expect_in != 0U) {
+	/* An unhandled data request has no status stage until DATA finishes.
+	 * Reject it and accept another SETUP instead of waiting forever. */
+	if (g_three_stage && (!src || !g_ep0_expect_in)) {
+		(void)dep_cmd(0U, DEPCMD_SETSTALL, 0U, 0U, 0U);
+		ep0_out_start();
+		return;
+	}
+	if (g_three_stage != 0U) {
 		if (len > wlen) {
 			len = wlen;
 		}
@@ -1680,7 +1707,9 @@ uint32_t qcom_usb_cmd_count(void)
 
 int qcom_usb_bulk_ready(void)
 {
-	return (g_bulk_ready != 0U) ? 1 : 0;
+	return g_bulk_ready && g_xfer_active[2] &&
+	       g_ep0_state == EP0_WAIT_SETUP && g_xfer_active[0] &&
+	       g_ep0_quiet_polls >= EP0_SETTLE_POLLS;
 }
 
 int qcom_usb_boot_requested(void)
@@ -2668,6 +2697,7 @@ void qcom_usb_handle_event(uint32_t evt)
 	if ((evt & 1U) != 0U) {
 		uint32_t type = (evt >> 8) & 0xFU;
 
+		g_ep0_quiet_polls = 0U;
 		usb_step("devevt");
 		if (type == 1U) {               /* USB RESET */
 			uart_puts_all("[mk] usb: BUS RESET\r\n");
@@ -2712,6 +2742,9 @@ void qcom_usb_handle_event(uint32_t evt)
 		uint32_t ep = (evt >> 1) & 0x1FU;
 		uint32_t type = (evt >> 6) & 0xFU;
 		uint32_t status = (evt >> 12) & 0xFU;
+
+		if (ep < 2U)
+			g_ep0_quiet_polls = 0U;
 
 		/* BUSERR is only meaningful on XferComplete / XferInProgress.
 		 * On XferNotReady the low status bits are the control phase
@@ -2819,6 +2852,9 @@ uint32_t qcom_usb_poll_events(void)
 	mark_step(0x10U);
 	count = r32(DWC3_BASE + DWC3_GEVNTCOUNT0) & DWC3_GEVNTCOUNT_MASK;
 	mark_step(0x11U);
+	if (g_bulk_ready && g_ep0_state == EP0_WAIT_SETUP &&
+	    g_ep0_quiet_polls < EP0_SETTLE_POLLS)
+		g_ep0_quiet_polls++;
 	if (count != 0U) {
 		usb_step("poll");
 		dma_inval(g_evt_buf, EVT_BUF_BYTES);

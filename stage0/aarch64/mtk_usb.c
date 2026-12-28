@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "mtk_usb.h"
+#include "mk_winusb.h"
 #include "mk_ext2.h"
 #include "mtk_i2c.h"
 #include "mtk_storage.h"
@@ -1362,6 +1363,17 @@ static void ep0_read_fifo(volatile uint8_t *base, uint8_t *buf, uint16_t len)
 static void ep0_send_data(volatile uint8_t *base, const uint8_t *buf, uint16_t len)
 {
 	ep_select(base, 0);
+	/* The extended property spans three 64-byte control packets. */
+	while (len > 64U) {
+		ep0_write_fifo(base, buf, 64U);
+		mmio_write16(base, MUSB_CSR0, MUSB_CSR0_TXPKTRDY);
+		ep0_wait_txpktrdy_clear(base, "continue");
+		if (mmio_read16(base, MUSB_CSR0) &
+		    (MUSB_CSR0_TXPKTRDY | MUSB_CSR0_P_SETUPEND))
+			return;
+		buf += 64U;
+		len -= 64U;
+	}
 	ep0_write_fifo(base, buf, len);
 	/* For IN data, push packet and mark end of control data stage. */
 	mmio_write16(base, MUSB_CSR0, MUSB_CSR0_TXPKTRDY | MUSB_CSR0_P_DATAEND);
@@ -1561,7 +1573,7 @@ static const uint8_t g_usb_device_desc[] = {
 	64,
 	(uint8_t) (USB_VID_GOOGLE & 0xffU), (uint8_t) (USB_VID_GOOGLE >> 8),
 	(uint8_t) (USB_PID_FASTBOOT & 0xffU), (uint8_t) (USB_PID_FASTBOOT >> 8),
-	0x19, 0x04,
+	0x20, 0x04,
 	1, 2, 3,
 	1
 };
@@ -1833,6 +1845,14 @@ static void handle_setup_packet(volatile uint8_t *base, const usb_setup_packet_t
 	uart_puts_all(" wLen=0x");
 	uart_puthex64_all(pkt->w_length);
 	uart_puts_all("\r\n");
+
+	const uint8_t *os = 0;
+	uint16_t size = mk_os_descriptor(pkt->bm_request_type, pkt->b_request,
+					pkt->w_value, pkt->w_index, &os);
+	if (size && pkt->w_length) {
+		ep0_send_data(base, os, size < pkt->w_length ? size : pkt->w_length);
+		return;
+	}
 
 	switch (pkt->b_request) {
 	case USB_REQ_GET_DESCRIPTOR:

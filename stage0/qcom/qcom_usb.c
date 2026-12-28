@@ -29,6 +29,7 @@
  */
 
 #include "qcom_usb.h"
+#include "mk_winusb.h"
 #include "qcom_soc.h"
 #include "qcom_uart.h"
 #include "qcom_gcc.h"
@@ -1009,7 +1010,7 @@ static const uint8_t DEV_DESC[18] = {
 	64,
 	0xD1, 0x18,
 	0xE0, 0x4E,
-	0x00, 0x01,
+	0x20, 0x04,
 	1, 2, 3,          /* iManufacturer, iProduct, iSerialNumber */
 	1
 };
@@ -1301,7 +1302,9 @@ static void ep0_handle_setup(void)
 	trace(0x03U, (uint32_t)g_setup_buf[4] | ((uint32_t)g_setup_buf[5] << 8) |
 	             ((uint32_t)g_setup_buf[6] << 16) | ((uint32_t)g_setup_buf[7] << 24));
 
-	if (breq == 6U) {                       /* GET_DESCRIPTOR */
+	len = mk_os_descriptor(bmreq, breq, wval,
+			g_setup_buf[4] | (g_setup_buf[5] << 8), &src);
+	if (!len && breq == 6U) {                       /* GET_DESCRIPTOR */
 		uint8_t type = (uint8_t)(wval >> 8);
 		if (type == 1U) {
 			src = DEV_DESC;

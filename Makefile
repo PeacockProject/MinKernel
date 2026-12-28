@@ -368,7 +368,7 @@ $(STAGE0_OUT_DIR)/mtk_dsi.o: $(STAGE0_DIR)/mtk_dsi.c $(STAGE0_DIR)/mtk_dsi.h $(S
 $(STAGE0_OUT_DIR)/mtk_pwm.o: $(STAGE0_DIR)/mtk_pwm.c $(STAGE0_DIR)/mtk_pwm.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) -c $< -o $@
 
-$(STAGE0_OUT_DIR)/mtk_usb.o: $(STAGE0_DIR)/mtk_usb.c $(STAGE0_DIR)/mtk_usb.h | $(STAGE0_OUT_DIR)
+$(STAGE0_OUT_DIR)/mtk_usb.o: $(STAGE0_DIR)/mtk_usb.c $(STAGE0_DIR)/mtk_usb.h stage0/common/mk_winusb.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) -c $< -o $@
 
 # SoC-independent code shared with the Qualcomm port.
@@ -403,6 +403,8 @@ clean:
 # rules are enough — and keeping them inside this guard means nothing here can
 # change how the MediaTek image is built.
 ifeq ($(SOC),qcom)
+
+$(STAGE0_OUT_DIR)/qcom_usb.o: stage0/common/mk_winusb.h
 
 ifeq ($(DEVICE),daisy)
 $(STAGE0_OUT_DIR)/entry.o $(STAGE0_OUT_DIR)/qcom_usb.o: $(DEVICE_PROFILE_MK)

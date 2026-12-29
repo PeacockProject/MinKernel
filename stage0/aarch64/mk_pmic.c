@@ -3,6 +3,28 @@
 #include "mk_pmic.h"
 #include "mk_fdt.h"
 
+#ifdef MK_SOC_MT6789
+/*
+ * MT6789 uses the ARB PWRAP block at 0x10026000.  Its register layout and
+ * command protocol are different from the MT6357 path below: only the eight
+ * offsets present in the vendor mt6789_regs[] table are documented, and the
+ * bootloader is expected to have left PWRAP initialized (INIT_DONE2 != 0 and
+ * the ARB init-done state bit set).
+ * We intentionally do not write the implicit-offset registers used by the
+ * generic pwrap_init fallback; see docs/A15-BLIND-BRINGUP.md.
+ */
+#define MTK_PMIC_WRAP_BASE 0x10026000ULL
+#define PWRAP_INIT_DONE2 0x0000U
+#define PWRAP_WACS2_CMD 0x0880U
+#define PWRAP_SWINF_2_WDATA_31_0 0x0884U
+#define PWRAP_SWINF_2_RDATA_31_0 0x0894U
+#define PWRAP_WACS2_VLDCLR 0x08a4U
+#define PWRAP_WACS2_RDATA 0x08a8U
+#define PWRAP_ARB_FSM_MASK (0x7U << 1)
+#define PWRAP_ARB_FSM_IDLE (0x0U << 1)
+#define PWRAP_ARB_FSM_WFVLDCLR (0x6U << 1)
+#define PWRAP_ARB_STATE_INIT_DONE1 (1U << 15)
+#else
 #define MTK_PMIC_WRAP_BASE 0x1000d000ULL
 #define PWRAP_INIT_DONE2 0x0a0U
 #define PWRAP_WACS2_CMD 0x0c20U
@@ -11,8 +33,14 @@
 #define PWRAP_WACS_FSM_MASK (0x7U << 16)
 #define PWRAP_WACS_FSM_IDLE (0x0U << 16)
 #define PWRAP_WACS_FSM_WFVLDCLR (0x6U << 16)
+#endif
 
+#ifdef MK_SOC_MT6789
+/* MT6366 uses the MT6358 register layout. */
+#define MT6357_TOPSTATUS_ADDR 0x28U
+#else
 #define MT6357_TOPSTATUS_ADDR 0x24U
+#endif
 #define MT6357_PONSTS_ADDR 0x0cU
 #define MT6357_POFFSTS_ADDR 0x0eU
 #define MT6357_TOP_RST_STATUS_ADDR 0x152U
@@ -21,7 +49,12 @@
 
 /* Charger detection */
 #define MT6357_CHR_TOP_CON0_ADDR 0xa88U
+#ifdef MK_SOC_MT6789
+/* MT6358/MT6366 RGS_CHRDET is bit 5 of CHR_CON0. */
+#define MT6357_RGS_CHRDET_SHIFT 5U
+#else
 #define MT6357_RGS_CHRDET_SHIFT 4U
+#endif
 
 /* Power control */
 #define MT6357_PPCCTL0_ADDR 0xa08U
@@ -34,6 +67,7 @@
 #define MT6357_PONSTS_PWRKEY_BIT 0U
 #define MT6357_PONSTS_CHRIN_BIT 2U
 
+#ifndef MK_SOC_MT6789
 static int pwrap_wait_idle(void)
 {
 	uint32_t i;
@@ -104,6 +138,91 @@ int mk_pmic_pwrap_read16(uint32_t adr, uint16_t *rdata)
 	mmio_write32(MTK_PMIC_WRAP_BASE + PWRAP_WACS2_VLDCLR, 1U);
 	return 0;
 }
+#else
+static int pwrap_arb_wait_idle(void)
+{
+	uint32_t i;
+	for (i = 0; i < 10000U; i++) {
+		uint32_t val = mmio_read32(MTK_PMIC_WRAP_BASE + PWRAP_WACS2_RDATA);
+		if ((val & PWRAP_ARB_FSM_MASK) == PWRAP_ARB_FSM_IDLE) {
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static int pwrap_arb_wait_vldclr(uint16_t *rdata)
+{
+	uint32_t i;
+	for (i = 0; i < 10000U; i++) {
+		uint32_t val = mmio_read32(MTK_PMIC_WRAP_BASE + PWRAP_WACS2_RDATA);
+		if ((val & PWRAP_ARB_FSM_MASK) == PWRAP_ARB_FSM_WFVLDCLR) {
+			*rdata = (uint16_t) (mmio_read32(MTK_PMIC_WRAP_BASE +
+					PWRAP_SWINF_2_RDATA_31_0) & 0xffffU);
+			return 0;
+		}
+	}
+	return -1;
+}
+
+int mk_pmic_pwrap_write16(uint32_t adr, uint16_t wdata)
+{
+	uint32_t val;
+
+	if (mmio_read32(MTK_PMIC_WRAP_BASE + PWRAP_INIT_DONE2) == 0U) {
+		return -1;
+	}
+	val = mmio_read32(MTK_PMIC_WRAP_BASE + PWRAP_WACS2_RDATA);
+	if ((val & PWRAP_ARB_FSM_MASK) == PWRAP_ARB_FSM_WFVLDCLR) {
+		mmio_write32(MTK_PMIC_WRAP_BASE + PWRAP_WACS2_VLDCLR, 1U);
+	}
+	if (pwrap_arb_wait_idle() != 0) {
+		return -1;
+	}
+
+	mmio_write32(MTK_PMIC_WRAP_BASE + PWRAP_SWINF_2_WDATA_31_0, wdata);
+	mmio_write32(MTK_PMIC_WRAP_BASE + PWRAP_WACS2_CMD,
+		     (1U << 29) | adr);
+	return 0;
+}
+
+int mk_pmic_pwrap_read16(uint32_t adr, uint16_t *rdata)
+{
+	uint32_t val;
+
+	if (rdata == 0) {
+		return -1;
+	}
+	if (mmio_read32(MTK_PMIC_WRAP_BASE + PWRAP_INIT_DONE2) == 0U) {
+		return -1;
+	}
+	val = mmio_read32(MTK_PMIC_WRAP_BASE + PWRAP_WACS2_RDATA);
+	if ((val & PWRAP_ARB_FSM_MASK) == PWRAP_ARB_FSM_WFVLDCLR) {
+		mmio_write32(MTK_PMIC_WRAP_BASE + PWRAP_WACS2_VLDCLR, 1U);
+	}
+	if (pwrap_arb_wait_idle() != 0) {
+		return -1;
+	}
+
+	mmio_write32(MTK_PMIC_WRAP_BASE + PWRAP_WACS2_CMD, adr);
+	if (pwrap_arb_wait_vldclr(rdata) != 0) {
+		return -1;
+	}
+	mmio_write32(MTK_PMIC_WRAP_BASE + PWRAP_WACS2_VLDCLR, 1U);
+	return 0;
+}
+
+uint32_t mk_pmic_pwrap_init_done(void)
+{
+	uint32_t init = mmio_read32(MTK_PMIC_WRAP_BASE + PWRAP_INIT_DONE2);
+	uint32_t state = mmio_read32(MTK_PMIC_WRAP_BASE + PWRAP_WACS2_RDATA);
+
+	if ((state & PWRAP_ARB_STATE_INIT_DONE1) == 0U) {
+		return 0U;
+	}
+	return init;
+}
+#endif
 
 uint8_t mk_pmic_power_pressed(void)
 {

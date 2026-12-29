@@ -37,7 +37,12 @@
 #define MT6357_PONSTS_ADDR 0x0cU
 #define MT6357_POFFSTS_ADDR 0x0eU
 #define MT6357_TOP_RST_STATUS_ADDR 0x152U
+#ifdef MK_SOC_MT6789
+#define MTK_WDT_TOPSTATUS_ADDR 0x28U
+#else
 #define MT6357_TOPSTATUS_ADDR 0x24U
+#define MTK_WDT_TOPSTATUS_ADDR MT6357_TOPSTATUS_ADDR
+#endif
 #define MTK_PMIC_WRAP_BASE 0x1000d000ULL
 #define PWRAP_INIT_DONE2 0x0a0U
 
@@ -229,7 +234,11 @@ void mk_stage0_log_reset_watchdog_state(const char *tag)
 	wdt_irq = mmio_read32(wdt_base + MTK_WDT_REQ_IRQ_EN);
 	wdt_latch2 = mmio_read32(wdt_base + MTK_WDT_LATCH_CTL2);
 
+#ifdef MK_SOC_MT6789
+	pwrap_init = mk_pmic_pwrap_init_done();
+#else
 	pwrap_init = mmio_read32(MTK_PMIC_WRAP_BASE + PWRAP_INIT_DONE2);
+#endif
 	if (mk_pmic_pwrap_read16(MT6357_PONSTS_ADDR, &ponsts) != 0) {
 		have_pmic = 0;
 	}
@@ -239,7 +248,7 @@ void mk_stage0_log_reset_watchdog_state(const char *tag)
 	if (mk_pmic_pwrap_read16(MT6357_TOP_RST_STATUS_ADDR, &top_rst) != 0) {
 		have_pmic = 0;
 	}
-	if (mk_pmic_pwrap_read16(MT6357_TOPSTATUS_ADDR, &topstatus) != 0) {
+	if (mk_pmic_pwrap_read16(MTK_WDT_TOPSTATUS_ADDR, &topstatus) != 0) {
 		have_pmic = 0;
 	}
 

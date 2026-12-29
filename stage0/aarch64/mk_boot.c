@@ -50,14 +50,32 @@
  * MK_FDT_COPY_ADDR:   copy of LK FDT, patched for Peacock boot
  */
 #define MK_GZIP_STAGE_ADDR    0x4C000000UL
+#ifdef MK_SOC_MT6789
+/*
+ * A15 fixed reserved regions include the CCCI dump at 0x4ae3e000 and the
+ * Samsung secdbg logs at 0x4f700000-0x50300000.  The legacy
+ * 0x49000000/0x50000000 placement would overlap them.  The A15 payload's BSS
+ * ends near 0x44107a40.  Place the kernel above that, cap it at 48 MiB so it
+ * stays below the LK FDT at 0x47c80000, and place the initrd below the CCCI
+ * dump.  This also leaves a large contiguous high-memory window for the
+ * 256 MiB ssmr CMA reservation.
+ */
+#define MK_KERNEL_BASE        0x44400000UL
+#define MK_INITRD_ADDR        0x49000000UL
+#else
 #define MK_KERNEL_BASE        0x49000000UL
 #define MK_INITRD_ADDR        0x50000000UL
+#endif
 #define MK_FDT_COPY_ADDR      0x54000000UL
 #define MK_FDT_MAX_SIZE       (2U * 1024U * 1024U)
-/* 32 MiB ends at 0x4E000000, still 32 MiB below the initrd at 0x50000000. */
+/* 32 MiB ends at 0x4E000000, in the A15 gap before the secdbg region. */
 #define MK_GZIP_MAX_SIZE      (32U * 1024U * 1024U)
 #define MK_INITRD_MAX_SIZE    (10U * 1024U * 1024U)
+#ifdef MK_SOC_MT6789
+#define MK_KERNEL_MAX_SIZE    (48U * 1024U * 1024U)
+#else
 #define MK_KERNEL_MAX_SIZE    (64U * 1024U * 1024U)
+#endif
 
 #define MK_SCTLR_EL1_INIT             0x30500800ULL
 #define MK_CPTR_EL2_DEFAULT           0x33ffULL

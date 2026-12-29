@@ -36,6 +36,21 @@ ifneq ("$(wildcard $(DEVICE_PROFILE_MK))","")
 include $(DEVICE_PROFILE_MK)
 endif
 
+# MediaTek SoC-family plumbing.  This is intentionally empty for the frozen
+# MT6765/OPPO A16 build so that its object files and image stay byte-identical.
+ifeq ($(SOC),mtk)
+ifeq ($(SOC_FAMILY),mt6789)
+MTK_SOC_CPPFLAGS := -DMK_SOC_MT6789=1
+MTK_SD_OBJ := $(STAGE0_OUT_DIR)/mtk_sd.o
+else
+MTK_SOC_CPPFLAGS :=
+MTK_SD_OBJ :=
+endif
+else
+MTK_SOC_CPPFLAGS :=
+MTK_SD_OBJ :=
+endif
+
 ifeq ($(SOC),qcom)
 # sm6125 is the tree's original target; keep it as the default so a bare
 # `make SOC=qcom` still builds the ginkgo image. A device profile that sets
@@ -168,6 +183,9 @@ STAGE0_KPAYLOAD_OBJS := \
 	$(STAGE0_OUT_DIR)/mtk_usb.o \
 	$(STAGE0_OUT_DIR)/mk_ui.o \
 	$(STAGE0_OUT_DIR)/mk_menu.o
+ifneq ($(MTK_SD_OBJ),)
+STAGE0_KPAYLOAD_OBJS += $(MTK_SD_OBJ)
+endif
 # Qualcomm ABL loads stage0 itself as the boot payload; there is no separate
 # kernel_payload. MediaTek packs the gzipped kpayload as the boot kernel.
 ifeq ($(SOC),qcom)
@@ -208,6 +226,9 @@ STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_PHOENIX_RECORD_MAGIC=\"$(PHOENIX_RECORD_
 endif
 ifdef BCB_PARA_LBA
 STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_BCB_PARA_LBA=$(BCB_PARA_LBA)
+endif
+ifdef BCB_PARA_LABEL
+STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_BCB_PARA_LABEL=\"$(BCB_PARA_LABEL)\"
 endif
 ifdef BOOT_LABEL
 STAGE0_KPAYLOAD_CPPFLAGS += -DMK_DEVICE_BOOT_LABEL=\"$(BOOT_LABEL)\"
@@ -327,6 +348,7 @@ $(STAGE0_OUT_DIR)/mk_ext2.o: $(STAGE0_DIR)/mk_ext2.c $(STAGE0_DIR)/mk_ext2.h $(S
 endif
 
 STAGE0_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -O2 -mgeneral-regs-only -Istage0/common
+STAGE0_CFLAGS += $(MTK_SOC_CPPFLAGS)
 
 ZLIB_STAGE0_CFLAGS := -target aarch64-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -nostdlib -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -O2 -mgeneral-regs-only -mstrict-align -DZ_SOLO -I$(STAGE0_DIR)
 
@@ -358,6 +380,11 @@ $(STAGE0_OUT_DIR)/mtk_display.o: $(STAGE0_DIR)/mtk_display.c $(STAGE0_DIR)/mtk_d
 
 $(STAGE0_OUT_DIR)/mtk_gpio.o: $(STAGE0_DIR)/mtk_gpio.c $(STAGE0_DIR)/mtk_gpio.h $(STAGE0_DIR)/mtk_panel.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) -c $< -o $@
+
+ifneq ($(SOC),qcom)
+$(STAGE0_OUT_DIR)/mtk_sd.o: $(STAGE0_DIR)/mtk_sd.c $(STAGE0_DIR)/mtk_sd.h $(STAGE0_DIR)/mk_pmic.h $(STAGE0_DIR)/mtk_gpio.h | $(STAGE0_OUT_DIR)
+	$(CLANG) $(STAGE0_CFLAGS) -c $< -o $@
+endif
 
 $(STAGE0_OUT_DIR)/mtk_i2c.o: $(STAGE0_DIR)/mtk_i2c.c $(STAGE0_DIR)/mtk_i2c.h | $(STAGE0_OUT_DIR)
 	$(CLANG) $(STAGE0_CFLAGS) -c $< -o $@

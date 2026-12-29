@@ -14,13 +14,17 @@ Design goals:
 
 Current status:
 - Boots Linux to OpenRC on OPPO A16 (MT6765/MT6357).
+- Blindly implemented Galaxy A15 4G (MT6789/MT6366) SD-card boot profile;
+  source-reviewed only, with no physical A15 validation.  See
+  `docs/A15-BLIND-BRINGUP.md`.
 - Fastboot USB with download, flash, getvar, and `oem` commands.
 - Display driver with DSI panel init, OVL overlay, and boot splash.
 - On-screen fastboot menu with volume/power key navigation.
 - Offline charging mode (charger-only boot detection, power off on unplug).
 - Boot status display (decompressing, loading initramfs, handoff).
 - ext2 filesystem reader, gzip/zlib decompressor, FDT patcher.
-- Watchdog management, PMIC access (MT6357 via pwrap).
+- Watchdog management, PMIC access (MT6357 on A16, MT6366 through the MT6789
+  ARB PWRAP on A15).
 
 ## Building
 
@@ -41,6 +45,15 @@ make -C mk bootimg-nokernel DEVICE=oppo-a16
 ```
 Output: `mk/out/bootimg/mk-oppo-a16-boot.img`
 
+Blind A15 4G build:
+```bash
+make -C mk clean
+make -C mk DEVICE=a15
+```
+Output: `mk/out/bootimg/mk-a15-boot.img`.  The A15 profile uses the same
+TWRP-style header-v2 boot image with a vendored 188001-byte dt_table and
+`SEANDROIDENFORCE`; it is not a stock Samsung-signed/AVB image.
+
 The pack helper supports:
 - Internal per-device layouts: `mk/devices/layouts/oppo-a16.env`
 - Stock image introspection: `--from-stock /path/to/boot.img`
@@ -54,10 +67,11 @@ stage0/aarch64/          — baremetal aarch64 source (the actual bootloader)
   mk_boot.c             — Linux boot chain (extlinux, decompress, FDT, jump)
   mk_fdt.c              — FDT read/query/patch
   mk_wdt.c              — watchdog timer
-  mk_pmic.c             — PMIC wrapper (MT6357)
+  mk_pmic.c             — PMIC wrapper (MT6357, MT6366/MT6789)
   mk_ui.c               — display, menus, charging screen, boot status
   mk_ext2.c             — ext2 filesystem reader
   mtk_usb.c             — USB PHY + fastboot protocol
+  mtk_sd.c              — MT6789 MSDC1 SD-card bootstrap (A15 profile)
   mtk_display.c          — DSI/OVL display backend
   mtk_panel.c           — panel profiles
   mtk_dsi.c / mtk_gpio.c / mtk_i2c.c / mtk_pwm.c — peripheral drivers

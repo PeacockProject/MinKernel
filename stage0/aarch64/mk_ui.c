@@ -308,9 +308,15 @@ void init_menu_buttons_from_fdt(const void *fdt)
 	    g_menu_buttons.vol_down_hwcode != 0xffffffffU) {
 		g_menu_buttons.has_any = 1U;
 	}
+#ifdef MK_SOC_MT6789
+	if (mk_pmic_pwrap_init_done() != 0U) {
+		g_menu_buttons.has_any = 1U;
+	}
+#else
 	if (mmio_read32(0x1000d000ULL + 0x0a0U) != 0U) {
 		g_menu_buttons.has_any = 1U;
 	}
+#endif
 
 	if (g_menu_buttons.has_any != 0U) {
 		uart_puts_all("[mk] menu keys up.gpio=0x");
@@ -322,7 +328,11 @@ void init_menu_buttons_from_fdt(const void *fdt)
 		uart_puts_all(" down.hw=0x");
 		uart_puthex64_all(g_menu_buttons.vol_down_hwcode);
 		uart_puts_all(" pwrap.init=0x");
+#ifdef MK_SOC_MT6789
+		uart_puthex64_all((uint64_t) mk_pmic_pwrap_init_done());
+#else
 		uart_puthex64_all(mmio_read32(0x1000d000ULL + 0x0a0U));
+#endif
 		uart_puts_all("\r\n");
 	}
 }

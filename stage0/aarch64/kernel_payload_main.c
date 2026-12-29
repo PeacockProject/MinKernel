@@ -12,6 +12,9 @@
 #include "mk_wdt.h"
 #include "mk_pmic.h"
 #include "mk_ui.h"
+#ifdef MK_SOC_MT6789
+#include "mtk_sd.h"
+#endif
 
 /* MediaTek MSDC0 (eMMC) for writing a minimal BCB into para. */
 #define MTK_MSDC0_BASE 0x11230000ULL
@@ -132,6 +135,10 @@
 #define MK_DEVICE_BCB_PARA_LBA 0ULL
 #endif
 
+#ifndef MK_DEVICE_BCB_PARA_LABEL
+#define MK_DEVICE_BCB_PARA_LABEL ((const char *) 0)
+#endif
+
 #ifndef MK_DEVICE_BOOT_LABEL
 #define MK_DEVICE_BOOT_LABEL ((const char *) 0)
 #endif
@@ -153,6 +160,16 @@ static uint8_t g_msdc_dma_sector_buf[512] __attribute__((aligned(64)));
 static int g_peacock_boot_found;
 static int g_peacock_root_found;
 static uint8_t g_msdc_multi_write_disable;
+#ifdef MK_SOC_MT6789
+static int g_active_storage_sd;
+static int g_storage_prepared;
+static int g_storage_ready;
+static int g_emmc_write_ready;
+static uint64_t g_a15_bcb_para_lba;
+#define MK_BCB_TARGET_LBA g_a15_bcb_para_lba
+#else
+#define MK_BCB_TARGET_LBA MK_DEVICE_BCB_PARA_LBA
+#endif
 
 /* LK MSDC register snapshot — taken before MK touches eMMC, restored at handoff
  * so the kernel's msdc driver finds the host in the same state LK left it. */
@@ -1209,6 +1226,12 @@ static int msdc0_read_sector(uint64_t lba, uint8_t *out512)
 	uint32_t rawcmd;
 	uint32_t i;
 
+#ifdef MK_SOC_MT6789
+	if (g_active_storage_sd != 0) {
+		return mk_stage0_mtk_sd_read_sector(lba, out512);
+	}
+#endif
+
 	if (out512 == 0 || (lba >> 32) != 0U) {
 		return 0;
 	}
@@ -1971,9 +1994,121 @@ static int stage0_find_partition_any(const char *label, uint64_t *out_start_lba,
 	return 0;
 }
 
+#ifdef MK_SOC_MT6789
+static int stage0_a15_sd_has_boot_targets(void)
+{
+	uint64_t lba = 0U;
+	uint64_t count = 0U;
+
+	if (MK_DEVICE_BOOT_LABEL == 0 && MK_DEVICE_ROOT_LABEL == 0) {
+		return 0;
+	}
+	if (MK_DEVICE_BOOT_LABEL != 0 &&
+	    !stage0_find_partition_any(MK_DEVICE_BOOT_LABEL, &lba, &count)) {
+		return 0;
+	}
+	if (MK_DEVICE_ROOT_LABEL != 0 &&
+	    !stage0_find_partition_any(MK_DEVICE_ROOT_LABEL, &lba, &count)) {
+		return 0;
+	}
+	return 1;
+}
+
+static int stage0_storage_ensure_emmc_write(void)
+{
+	if (g_emmc_write_ready != 0) {
+		return 1;
+	}
+	if (msdc0_select_user_area()) {
+		g_emmc_write_ready = 1;
+		return 1;
+	}
+	uart_puts_all("[mk] storage: eMMC write medium unavailable\r\n");
+	return 0;
+}
+
+static int stage0_a15_resolve_bcb_lba(void)
+{
+	int saved_active_sd;
+
+	if (g_a15_bcb_para_lba != 0ULL) {
+		return stage0_storage_ensure_emmc_write();
+	}
+	if (MK_DEVICE_BCB_PARA_LABEL == 0 || MK_DEVICE_BCB_PARA_LABEL[0] == '\0') {
+		return 0;
+	}
+	if (!stage0_storage_ensure_emmc_write()) {
+		return 0;
+	}
+
+	/*
+	 * The BCB label must be looked up in the eMMC GPT.  If SD is the
+	 * active read medium, temporarily bypass it while scanning eMMC.
+	 */
+	saved_active_sd = g_active_storage_sd;
+	g_active_storage_sd = 0;
+	{
+		uint64_t count = 0U;
+		if (stage0_find_partition_any(MK_DEVICE_BCB_PARA_LABEL,
+					      &g_a15_bcb_para_lba, &count)) {
+			uart_puts_all("[mk] BCB para label ");
+			uart_puts_all(MK_DEVICE_BCB_PARA_LABEL);
+			uart_puts_all(" lba=0x");
+			uart_puthex64_all(g_a15_bcb_para_lba);
+			uart_puts_all("\r\n");
+		}
+	}
+	g_active_storage_sd = saved_active_sd;
+	return g_a15_bcb_para_lba != 0ULL;
+}
+#endif
+
 int mk_stage0_storage_prepare(void)
 {
+#ifdef MK_SOC_MT6789
+	int sd_ok;
+	int sd_bootable;
+
+	if (g_storage_prepared != 0) {
+		return g_storage_ready;
+	}
+	g_storage_prepared = 1;
+
+	sd_ok = mk_stage0_mtk_sd_init();
+	if (sd_ok != 0) {
+		g_active_storage_sd = 1;
+		sd_bootable = stage0_a15_sd_has_boot_targets();
+		if (sd_bootable != 0) {
+			g_storage_ready = 1;
+			uart_puts_all("[mk] storage: selected SD (boot/root labels found)\r\n");
+			return 1;
+		}
+		uart_puts_all("[mk] storage: SD present but boot/root labels incomplete; "
+			      "trying eMMC\r\n");
+		g_active_storage_sd = 0;
+	}
+
+	if (msdc0_select_user_area()) {
+		g_emmc_write_ready = 1;
+		g_storage_ready = 1;
+		uart_puts_all("[mk] storage: selected eMMC\r\n");
+		return 1;
+	}
+
+	if (sd_ok != 0) {
+		/* eMMC is absent/unusable, keep SD active for discovery. */
+		g_active_storage_sd = 1;
+		g_storage_ready = 1;
+		uart_puts_all("[mk] storage: eMMC unavailable, using SD for discovery\r\n");
+		return 1;
+	}
+
+	g_storage_ready = 0;
+	uart_puts_all("[mk] storage: no usable medium\r\n");
+	return 0;
+#else
 	return msdc0_select_user_area();
+#endif
 }
 
 int mk_stage0_storage_find_partition(const char *label, uint64_t *out_start_lba, uint64_t *out_lba_count)
@@ -2007,6 +2142,11 @@ int mk_stage0_storage_read_sector(uint64_t lba, uint8_t *out512)
 
 int mk_stage0_storage_write_sector(uint64_t lba, const uint8_t *in512)
 {
+#ifdef MK_SOC_MT6789
+	if (!stage0_storage_ensure_emmc_write()) {
+		return 0;
+	}
+#endif
 	return msdc0_write_sector_dma(lba, in512);
 }
 
@@ -2018,6 +2158,11 @@ int mk_stage0_storage_write_sectors(uint64_t lba, const uint8_t *in, uint32_t se
 	if (in == 0 || sector_count == 0U) {
 		return 0;
 	}
+#ifdef MK_SOC_MT6789
+	if (!stage0_storage_ensure_emmc_write()) {
+		return 0;
+	}
+#endif
 
 	while (n < sector_count) {
 		uint32_t todo = sector_count - n;
@@ -2061,6 +2206,16 @@ int mk_stage0_storage_capacity_bytes(uint64_t *out_bytes)
 	if (out_bytes == 0) {
 		return 0;
 	}
+#ifdef MK_SOC_MT6789
+	if (g_active_storage_sd != 0) {
+		uint64_t sd_capacity = mk_stage0_mtk_sd_capacity_bytes();
+		if (sd_capacity == 0U) {
+			return 0;
+		}
+		*out_bytes = sd_capacity;
+		return 1;
+	}
+#endif
 	if (!msdc0_select_user_area()) {
 		return 0;
 	}
@@ -2082,11 +2237,21 @@ int mk_stage0_storage_capacity_bytes(uint64_t *out_bytes)
 
 int mk_stage0_storage_flush(void)
 {
+#ifdef MK_SOC_MT6789
+	if (g_active_storage_sd != 0 && g_emmc_write_ready == 0) {
+		return 1;
+	}
+#endif
 	return msdc0_flush_cache();
 }
 
 void mk_stage0_storage_clr_write_prot_range(uint64_t start_lba, uint64_t sector_count)
 {
+#ifdef MK_SOC_MT6789
+	if (!stage0_storage_ensure_emmc_write()) {
+		return;
+	}
+#endif
 	msdc0_clr_write_prot_range(start_lba, sector_count);
 }
 
@@ -2115,9 +2280,19 @@ static void discover_peacock_partitions(void)
 	if (MK_DEVICE_BOOT_LABEL == 0 && MK_DEVICE_ROOT_LABEL == 0) {
 		return;
 	}
+#ifdef MK_SOC_MT6789
+	if (g_storage_prepared == 0) {
+		(void) mk_stage0_storage_prepare();
+	}
+	if (g_active_storage_sd == 0 && g_emmc_write_ready == 0 &&
+	    !msdc0_select_user_area()) {
+		uart_puts_all("[mk] gpt scan: failed to switch user area, trying current area\r\n");
+	}
+#else
 	if (!msdc0_select_user_area()) {
 		uart_puts_all("[mk] gpt scan: failed to switch user area, trying current area\r\n");
 	}
+#endif
 	if (!msdc0_read_sector(1U, header)) {
 		uart_puts_all("[mk] gpt scan: primary header missing\r\n");
 		uart_puts_all("[mk] gpt scan: lba1 read failed\r\n");
@@ -2297,7 +2472,11 @@ int mk_stage0_write_para_bcb(uint8_t set_recovery)
 	uint32_t txcnt;
 	uint64_t base = MTK_MSDC0_BASE;
 
-	if (MK_DEVICE_BCB_PARA_LBA == 0ULL) {
+#ifdef MK_SOC_MT6789
+	(void) stage0_a15_resolve_bcb_lba();
+#endif
+
+	if (MK_BCB_TARGET_LBA == 0ULL) {
 		uart_puts_all("[mk] no BCB para LBA configured\r\n");
 		return 0;
 	}
@@ -2330,7 +2509,7 @@ int mk_stage0_write_para_bcb(uint8_t set_recovery)
 	mmio_write32(base + SDC_CFG,
 		   (mmio_read32(base + SDC_CFG) & ~SDC_CFG_BUSWIDTH_MASK) | SDC_CFG_BUSWIDTH_8BIT);
 	mmio_write32(base + SDC_BLK_NUM, 1U);
-	mmio_write32(base + SDC_ARG, (uint32_t) MK_DEVICE_BCB_PARA_LBA);
+	mmio_write32(base + SDC_ARG, (uint32_t) MK_BCB_TARGET_LBA);
 
 	rawcmd = MMC_RAWCMD_WRITE(MMC_CMD24_WRITE_BLOCK, MMC_RSP_R1, 512U);
 	mmio_write32(base + SDC_CMD, rawcmd);
@@ -2623,6 +2802,11 @@ void mk_payload_main(uint64_t fdt_ptr)
 		}
 
 		uart_puts_all("[mk] payload loop end\r\n");
+#ifdef MK_SOC_MT6789
+		if (mk_stage0_storage_prepare() == 0) {
+			uart_puts_all("[mk] storage: no bootable medium\r\n");
+		}
+#endif
 		discover_peacock_partitions();
 		if (!peacock_boot_targets_missing() && vol_down_held()) {
 			uart_puts_all("[mk] peacock boot found, direct chainload by key request\r\n");
@@ -2630,6 +2814,20 @@ void mk_payload_main(uint64_t fdt_ptr)
 			mk_boot_linux(fdt_ptr, g_peacock_boot_lba);
 			uart_puts_all("[mk] direct linux handoff returned, entering menu fallback\r\n");
 		}
+#if defined(MK_SOC_MT6789) && (MK_DEVICE_HAS_FASTBOOT_USB == 0)
+		/*
+		 * The A15 profile has no verified display or USB fastboot PHY.
+		 * A silent menu would either hang or be misleading, so boot the
+		 * discovered SD target automatically.  The volume-down direct
+		 * path above remains available and has the same effect.
+		 */
+		if (!peacock_boot_targets_missing() && !vol_down_held()) {
+			uart_puts_all("[mk] A15: boot targets found, auto-booting\r\n");
+			mk_ui_boot_status("BOOTING");
+			mk_boot_linux(fdt_ptr, g_peacock_boot_lba);
+			uart_puts_all("[mk] A15 auto-boot returned, entering menu fallback\r\n");
+		}
+#endif
 
 	mk_ui_set_boot_fb(&info, fb_fallback_width, fb_fallback_height, fb_fallback_align);
 

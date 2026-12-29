@@ -24,6 +24,9 @@ out/
 *.bin.gz
 *.img
 
+# Vendored A15 TWRP prebuilt dt_table required by devices/layouts/a15.env
+!devices/a15/dtb.img
+
 # State
 .state
 hwparam.json

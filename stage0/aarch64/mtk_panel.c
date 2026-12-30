@@ -98,6 +98,67 @@ static const mk_stage0_panel_t g_panels[] = {
 		.lcd_bias_ctrl3_reg = 0x43U,
 		.dsi_mode = MK_STAGE0_DSI_MODE_CMD,
 	},
+#ifdef MK_SOC_MT6789
+	{
+		/*
+		 * Galaxy A15 4G (MT6789).  The bootloader LCM tag still says
+		 * "nt36672e_fhdp_dsi_vdo_60hz_jdi_dphy_drv" but the board's
+		 * actual panel driver is Samsung S6E8FC3 (s6e8fc3_a15).
+		 *
+		 * Stage0 deliberately does not re-initialise the MT6789 DSI
+		 * host or send the S6E8FC3 DSC/init command table; that is a
+		 * much larger, unvalidated bring-up (DSC + video mode).  This
+		 * profile exists so the menu can render into the framebuffer
+		 * that the bootloader's OVL is already scanning, and so the
+		 * platform logs the right geometry.  The A15 boot tag reports
+		 * islcm_inited=0, so a dark panel here means the bootloader
+		 * did not light the panel and DSI/panel bring-up is still
+		 * required.  See docs/A15-BLIND-BRINGUP.md.
+		 */
+		.id = MK_STAGE0_PANEL_ID_S6E8FC3_A15_DSI_VDO,
+		.backend = MK_STAGE0_PANEL_BACKEND_S6E8FC3_A15_VDO,
+		.fb_width = 1080U,
+		.fb_height = 2340U,
+		.fb_align = 32U,
+		.dsi_lanes = 4U,
+		.dsi_packet_size = 256U,
+		/* MTK,timing,dsi-hs-clk = <898> is the bit rate; the existing
+		 * DSI helper doubles this field, so store 449 MHz. */
+		.dsi_pll_clock_cmd = 449U,
+		.dsi_pll_clock_vdo = 449U,
+		/* Native 90HS mode: panel_h_porch = <61 162 34>,
+		 * panel_v_porch = <14 44 2>. */
+		.dsi_vsync_active = 14U,
+		.dsi_vback_porch = 44U,
+		.dsi_vfront_porch = 2U,
+		.dsi_hsync_active = 61U,
+		.dsi_hback_porch = 162U,
+		.dsi_hfront_porch = 34U,
+		.lane_swap_enable = 0U,
+		.lane_swap = {0U, 1U, 2U, 3U, 4U, 1U},
+		/* panel_power_on: VDD3 (GPIO152), 1 ms, VCI (GPIO21), 10 ms,
+		 * reset high, 10 ms, low, 10 ms, high, 10 ms. */
+		.reset_delay0_ms = 1U,
+		.reset_delay1_ms = 10U,
+		.reset_delay2_ms = 10U,
+		.reset_delay3_ms = 10U,
+		.reset_gpio = 85U,
+		/* The A15 rails are fixed regulators enabled by GPIO152 (VDD3)
+		 * and GPIO21 (VCI); they are not the A16 LCD bias rails, so the
+		 * bias fields stay unset until A15 panel power-up is ported. */
+		.bias_enp_gpio = MK_STAGE0_GPIO_NONE,
+		.bias_enn_gpio = MK_STAGE0_GPIO_NONE,
+		.vddio_gpio = MK_STAGE0_GPIO_NONE,
+		.runtime_fb_addr = 0U,
+		.runtime_fb_size = 0U,
+		.runtime_fb_stride = 0U,
+		.lcd_bias_i2c_base = MK_STAGE0_I2C_NONE,
+		.lcd_bias_i2c_addr = 0U,
+		.lcd_bias_voltage_reg = MK_STAGE0_LCD_BIAS_SKIP_REG,
+		.lcd_bias_ctrl3_reg = MK_STAGE0_LCD_BIAS_SKIP_REG,
+		.dsi_mode = MK_STAGE0_DSI_MODE_SYNC_PULSE_VDO,
+	},
+#endif
 };
 
 const mk_stage0_panel_t *mk_stage0_panel_find(const char *boot_name)
@@ -141,6 +202,10 @@ const char *mk_stage0_panel_name(const mk_stage0_panel_t *panel)
 		return "ilt7807s_hlt_jelly_hdp_dsi_vdo_lcm";
 	case MK_STAGE0_PANEL_ID_NT35695B_FHD_DSI_CMD_AUO_RT5081:
 		return "nt35695B_fhd_dsi_cmd_auo_rt5081_drv";
+#ifdef MK_SOC_MT6789
+	case MK_STAGE0_PANEL_ID_S6E8FC3_A15_DSI_VDO:
+		return "nt36672e_fhdp_dsi_vdo_60hz_jdi_dphy_drv";
+#endif
 	case MK_STAGE0_PANEL_ID_NONE:
 	default:
 		return 0;
@@ -158,6 +223,10 @@ const char *mk_stage0_panel_backend_name(const mk_stage0_panel_t *panel)
 		return "ilt7807s-hlt-jelly-hdp-vdo";
 	case MK_STAGE0_PANEL_BACKEND_NT35695B_FHD_CMD_AUO_RT5081:
 		return "nt35695b-fhd-cmd-auo-rt5081";
+#ifdef MK_SOC_MT6789
+	case MK_STAGE0_PANEL_BACKEND_S6E8FC3_A15_VDO:
+		return "s6e8fc3-a15-vdo";
+#endif
 	case MK_STAGE0_PANEL_BACKEND_NONE:
 	default:
 		return 0;

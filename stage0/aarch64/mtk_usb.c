@@ -5,6 +5,16 @@
 #include "mtk_i2c.h"
 #include "mtk_storage.h"
 
+#ifdef MK_SOC_MT6789
+/*
+ * A15 does not run the A16 SGM7220/MT6357 USB paths, but the helpers stay in
+ * the image for A16.  Suppress -Wunused-function only for the A15 build.
+ */
+#define MK_USB_A16_ONLY __attribute__((unused))
+#else
+#define MK_USB_A16_ONLY
+#endif
+
 #define MTK_USB0_BASE 0x11200000ULL
 /*
  * MT6765 downstream maps USB PHY through the 2nd "usb0" resource
@@ -12,7 +22,12 @@
  * 0x11210000 is the usb_sif node but does not back the PHY accesses used by
  * usb20 PHY programming sequence.
  */
+#ifdef MK_SOC_MT6789
+/* A15 (MT6789) usb0 second resource: u2phy0 at 0x11f40000, size 0x700. */
+#define MTK_USB_SIF_BASE 0x11f40000ULL
+#else
 #define MTK_USB_SIF_BASE 0x11cc0000ULL
+#endif
 #define MTK_I2C3_BASE 0x11009000ULL
 #define MTK_I2C5_BASE 0x11016000ULL
 #define MTK_TOPCKGEN_BASE 0x10000000ULL
@@ -97,6 +112,22 @@
 #define MTK_CLK_CFG_5_USB_TOP_GATE_BIT 23U
 #define MTK_CLK_CFG_UPDATE_USB_TOP_SEL_BIT 22U
 
+#ifdef MK_SOC_MT6789
+/* MT6789 TOPCKGEN CLK_CFG_9 owns the USB_TOP mux (lsb 24, width 2). */
+#define MTK_CLK_CFG_9 0x0a0U
+#define MTK_CLK_CFG_9_SET 0x0a4U
+#define MTK_CLK_CFG_9_CLR 0x0a8U
+#define MTK_CLK_CFG_UPDATE1 0x008U
+#define MTK_CLK_CFG_9_USB_TOP_SEL_MASK (0x3U << 24)
+#define MTK_CLK_CFG_9_USB_TOP_GATE_BIT 31U
+#define MTK_CLK_CFG_UPDATE1_USB_TOP_SEL_BIT 8U
+/* MT6789 IFRAO2 gate for CLK_IFRAO_SSUSB. */
+#define MTK_IFRAO2_CLR 0x0a8U
+#define MTK_IFRAO2_SET 0x0a4U
+#define MTK_IFRAO2_STA 0x0acU
+#define MTK_IFRAO_SSUSB_BIT 1U
+#endif
+
 #define MTK_IFR2_CLR 0x084U
 #define MTK_IFR2_SET 0x080U
 #define MTK_IFR2_STA 0x090U
@@ -128,7 +159,12 @@
 #define CHUNK_TYPE_DONT 0xcac3U
 #define CHUNK_TYPE_CRC32 0xcac4U
 
+#ifdef MK_SOC_MT6789
+/* generic-tphy-v2: U2PHY_COM offset inside the u2phy port. */
+#define U2PHY_COM_BASE 0x300U
+#else
 #define U2PHY_COM_BASE 0x800U
+#endif
 #define U3P_USBPHYACR0 0x000U
 #define U3P_USBPHYACR1 0x004U
 #define U3P_USBPHYACR5 0x014U
@@ -157,6 +193,27 @@
 #define P2C_RG_USB20_GPIO_CTL (1U << 9)
 #define P2C_USB20_GPIO_MODE (1U << 8)
 #define P2C_U2_GPIO_CTR_MSK (P2C_RG_USB20_GPIO_CTL | P2C_USB20_GPIO_MODE)
+
+#ifdef MK_SOC_MT6789
+/* MT6789 TPHY U2 register fields used by the A15 bring-up sequence. */
+#define PA1_RG_VRT_SEL_MASK (0x7U << 12)
+#define PA1_RG_TERM_SEL_MASK (0x7U << 8)
+#define PA1_RG_INTR_CAL_MASK (0x1fU << 19)
+#define PA6_RG_U2_PHY_REV6_MASK (0x3U << 30)
+#define PA6_RG_U2_PHY_REV4_MASK (1U << 28)
+#define PA6_RG_U2_DISCTH_MASK (0xfU << 4)
+#define P2C_FORCE_DATAIN (1U << 23)
+#define P2C_FORCE_DM_PULLDOWN (1U << 21)
+#define P2C_FORCE_DP_PULLDOWN (1U << 20)
+#define P2C_FORCE_XCVRSEL (1U << 19)
+#define P2C_FORCE_TERMSEL (1U << 17)
+#define P2C_RG_DATAIN (0xfU << 10)
+#define P2C_RG_DMPULLDOWN (1U << 7)
+#define P2C_RG_DPPULLDOWN (1U << 6)
+#define P2C_RG_XCVRSEL (0x3U << 4)
+#define P2C_RG_SUSPENDM (1U << 3)
+#define P2C_RG_TERMSEL (1U << 2)
+#endif
 
 #define P2C_FORCE_UART_EN (1U << 26)
 #define P2C_FORCE_SUSPENDM (1U << 18)
@@ -273,6 +330,23 @@ static void mk_delay_ms(uint32_t ms)
 	}
 }
 
+#ifdef MK_SOC_MT6789
+static void mk_delay_us(uint32_t us)
+{
+	uint64_t freq = mk_rd_cntfrq();
+	uint64_t start = mk_rd_cntpct();
+	uint64_t ticks;
+
+	if (freq == 0U || us == 0U) {
+		return;
+	}
+	ticks = (freq * (uint64_t) us) / 1000000ULL;
+	while ((mk_rd_cntpct() - start) < ticks) {
+		__asm__ volatile("");
+	}
+}
+#endif
+
 /* Print elapsed ms since 'start_ct' using the system counter. */
 static void mk_print_elapsed_ms(uint64_t start_ct, const char *label)
 {
@@ -312,6 +386,9 @@ static struct {
 	uint8_t valid;
 } g_usb_clock_saved;
 static struct {
+#ifdef MK_SOC_MT6789
+	uint32_t acr0;
+#endif
 	uint32_t acr1;
 	uint32_t acr5;
 	uint32_t acr6;
@@ -721,7 +798,7 @@ static int usb_try_force_typec_sink_sgm7220_on(uint64_t i2c_base, uint8_t addr7)
 	return 0;
 }
 
-static void usb_try_force_typec_sink_sgm7220(void)
+static void MK_USB_A16_ONLY usb_try_force_typec_sink_sgm7220(void)
 {
 	g_tcpc_ready = 0U;
 
@@ -735,7 +812,7 @@ static void usb_try_force_typec_sink_sgm7220(void)
 	(void) usb_try_force_typec_sink_sgm7220_on(MTK_I2C3_BASE, 0x60U);
 }
 
-static void usb_wait_typec_attach_sgm7220(void)
+static void MK_USB_A16_ONLY usb_wait_typec_attach_sgm7220(void)
 {
 	uint8_t reg_int = 0U;
 	uint8_t reg_mod = 0U;
@@ -880,7 +957,7 @@ static int pwrap_write16(uint32_t adr, uint16_t wdata)
 	return 0;
 }
 
-static void usb_enable_vusb33(void)
+static void MK_USB_A16_ONLY usb_enable_vusb33(void)
 {
 	uint16_t regv;
 	uint16_t op_en;
@@ -946,7 +1023,7 @@ static void usb_enable_vusb33(void)
 	}
 }
 
-static void usb_restore_vusb33(void)
+static void MK_USB_A16_ONLY usb_restore_vusb33(void)
 {
 	if (g_vusb33_saved.valid == 0U) {
 		return;
@@ -973,6 +1050,17 @@ static void usb_restore_vusb33(void)
 static void emmc_vcc_cycle(void)
 {
 	uint16_t regv;
+
+#ifdef MK_SOC_MT6789
+	/*
+	 * This helper drives the MT6357 VEMC LDO through the MT6357 PWRAP
+	 * window.  The A15 uses MT6366 with the MT6789 ARB PWRAP at a
+	 * different base, and the A15 storage path is SD (MSDC1).  Do not
+	 * poke the MT6357 registers here.
+	 */
+	uart_puts_all("[mk] msdc: A15 VEMC cycle skipped (MT6366 unsupported)\r\n");
+	return;
+#endif
 
 	if (pwrap_read16(MT6357_RG_LDO_VEMC_EN_ADDR, &regv) != 0) {
 		uart_puts_all("[mk] msdc: vemc read failed, skip vcc cycle\r\n");
@@ -1012,8 +1100,186 @@ static void emmc_vcc_cycle(void)
 	uart_puts_all("[mk] msdc: vcc cycle done\r\n");
 }
 
+#ifdef MK_SOC_MT6789
+static void usb_phy_a15_props(volatile uint8_t *sif)
+{
+	uint32_t v;
+
+	/* mediatek,eye-vrt=<5>, eye-term=<5>, intr=<0x19> */
+	v = mmio_read32(sif, U2PHY_COM_BASE + U3P_USBPHYACR1);
+	v &= ~(PA1_RG_VRT_SEL_MASK | PA1_RG_TERM_SEL_MASK | PA1_RG_INTR_CAL_MASK);
+	v |= (5U << 12) | (5U << 8) | (0x19U << 19);
+	mmio_write32(sif, U2PHY_COM_BASE + U3P_USBPHYACR1, v);
+
+	/* mediatek,rev4=<1>, rev6=<2>, rx_sqth=<0>, discth=<0x0a> */
+	v = mmio_read32(sif, U2PHY_COM_BASE + U3P_USBPHYACR6);
+	v &= ~(PA6_RG_U2_DISCTH_MASK | PA6_RG_U2_SQTH_MASK |
+	       PA6_RG_U2_PHY_REV4_MASK | PA6_RG_U2_PHY_REV6_MASK);
+	v |= (0x0aU << 4) | 0U | PA6_RG_U2_PHY_REV4_MASK |
+	     (2U << 30);
+	mmio_write32(sif, U2PHY_COM_BASE + U3P_USBPHYACR6, v);
+}
+
+/*
+ * MT6789 u2phy0 bring-up, derived from the vendor phy-mtk-tphy.c:
+ * u2_phy_instance_init -> u2_phy_instance_power_on -> PHY_MODE_USB_DEVICE.
+ * The A15 DT supplies eye-vrt/term/intr/rev4/rev6/rx_sqth/discth and no
+ * eye-src, so the HS slew value is the same conservative fallback used by the
+ * A16 path rather than a frequency-meter calibration.
+ */
+static void usb_phy_init_a15(void)
+{
+	volatile uint8_t *sif = (volatile uint8_t *) (uintptr_t) MTK_USB_SIF_BASE;
+	uint32_t v;
+
+#define A15_PHY_RD(off) mmio_read32(sif, U2PHY_COM_BASE + (off))
+#define A15_PHY_WR(off, val) mmio_write32(sif, U2PHY_COM_BASE + (off), (val))
+
+	if (g_usb_phy_saved.valid == 0U) {
+		g_usb_phy_saved.acr0 = A15_PHY_RD(U3P_USBPHYACR0);
+		g_usb_phy_saved.acr1 = A15_PHY_RD(U3P_USBPHYACR1);
+		g_usb_phy_saved.acr5 = A15_PHY_RD(U3P_USBPHYACR5);
+		g_usb_phy_saved.acr6 = A15_PHY_RD(U3P_USBPHYACR6);
+		g_usb_phy_saved.acr3 = A15_PHY_RD(0x01cU);
+		g_usb_phy_saved.acr4 = A15_PHY_RD(U3P_U2PHYACR4);
+		g_usb_phy_saved.dtm0 = A15_PHY_RD(U3P_U2PHYDTM0);
+		g_usb_phy_saved.dtm1 = A15_PHY_RD(U3P_U2PHYDTM1);
+		g_usb_phy_saved.bc12c = A15_PHY_RD(U3P_U2PHYBC12C);
+		g_usb_phy_saved.valid = 1U;
+	}
+
+	/* u2_phy_instance_init() */
+	v = A15_PHY_RD(U3P_U2PHYDTM0);
+	v &= ~(P2C_FORCE_UART_EN | P2C_FORCE_SUSPENDM);
+	v |= (1U << 4) | (0U << 10); /* XCVRSEL=1, DATAIN=0 */
+	A15_PHY_WR(U3P_U2PHYDTM0, v);
+
+	v = A15_PHY_RD(U3P_U2PHYDTM1);
+	v &= ~P2C_RG_UART_EN;
+	A15_PHY_WR(U3P_U2PHYDTM1, v);
+
+	v = A15_PHY_RD(U3P_USBPHYACR0);
+	v |= PA0_RG_USB20_INTR_EN;
+	A15_PHY_WR(U3P_USBPHYACR0, v);
+
+	v = A15_PHY_RD(U3P_USBPHYACR5);
+	v &= ~PA5_RG_U2_HS_100U_U3_EN;
+	A15_PHY_WR(U3P_USBPHYACR5, v);
+
+	v = A15_PHY_RD(U3P_U2PHYACR4);
+	v &= ~P2C_U2_GPIO_CTR_MSK;
+	A15_PHY_WR(U3P_U2PHYACR4, v);
+
+	v = A15_PHY_RD(U3P_USBPHYACR6);
+	v &= ~PA6_RG_U2_BC11_SW_EN;
+	v &= ~PA6_RG_U2_SQTH_MASK;
+	v |= PA6_RG_U2_SQTH_VAL(2U);
+	A15_PHY_WR(U3P_USBPHYACR6, v);
+
+	/* u2_phy_efuse_set()/u2_phy_props_set() after instance init. */
+	usb_phy_a15_props(sif);
+
+	/* u2_phy_instance_power_on() */
+	v = A15_PHY_RD(U3P_U2PHYDTM0);
+	v |= P2C_FORCE_SUSPENDM;
+	A15_PHY_WR(U3P_U2PHYDTM0, v);
+
+	v = A15_PHY_RD(U3P_U2PHYDTM0);
+	v &= ~P2C_RG_SUSPENDM;
+	A15_PHY_WR(U3P_U2PHYDTM0, v);
+
+	v = A15_PHY_RD(U3P_U2PHYDTM0);
+	v |= P2C_RG_SUSPENDM;
+	A15_PHY_WR(U3P_U2PHYDTM0, v);
+	mk_delay_us(30U);
+
+	v = A15_PHY_RD(U3P_U2PHYDTM0);
+	v &= ~P2C_FORCE_SUSPENDM;
+	A15_PHY_WR(U3P_U2PHYDTM0, v);
+
+	v = A15_PHY_RD(U3P_U2PHYDTM0);
+	v &= ~P2C_RG_SUSPENDM;
+	A15_PHY_WR(U3P_U2PHYDTM0, v);
+
+	v = A15_PHY_RD(U3P_U2PHYDTM0);
+	v &= ~P2C_FORCE_UART_EN;
+	A15_PHY_WR(U3P_U2PHYDTM0, v);
+
+	v = A15_PHY_RD(U3P_U2PHYDTM1);
+	v &= ~P2C_RG_UART_EN;
+	A15_PHY_WR(U3P_U2PHYDTM1, v);
+
+	v = A15_PHY_RD(U3P_U2PHYACR4);
+	v &= ~P2C_U2_GPIO_CTR_MSK;
+	A15_PHY_WR(U3P_U2PHYACR4, v);
+
+	v = A15_PHY_RD(U3P_U2PHYDTM0);
+	v &= ~P2C_FORCE_SUSPENDM;
+	A15_PHY_WR(U3P_U2PHYDTM0, v);
+
+	v = A15_PHY_RD(U3P_U2PHYDTM0);
+	v &= ~(P2C_RG_XCVRSEL | P2C_RG_DATAIN | P2C_DTM0_PART_MASK);
+	A15_PHY_WR(U3P_U2PHYDTM0, v);
+
+	v = A15_PHY_RD(U3P_USBPHYACR6);
+	v &= ~PA6_RG_U2_BC11_SW_EN;
+	A15_PHY_WR(U3P_USBPHYACR6, v);
+
+	v = A15_PHY_RD(U3P_USBPHYACR6);
+	v |= PA6_RG_U2_OTG_VBUSCMP_EN;
+	A15_PHY_WR(U3P_USBPHYACR6, v);
+
+	v = A15_PHY_RD(U3P_U2PHYDTM1);
+	v |= P2C_RG_VBUSVALID | P2C_RG_AVALID;
+	v &= ~P2C_RG_SESSEND;
+	A15_PHY_WR(U3P_U2PHYDTM1, v);
+
+	v = A15_PHY_RD(U3P_USBPHYACR6);
+	v &= ~PA6_RG_U2_PHY_REV6_MASK;
+	v |= (1U << 30);
+	A15_PHY_WR(U3P_USBPHYACR6, v);
+	mk_delay_us(800U);
+
+	/* HS slew fallback; the vendor would frequency-meter when eye-src is
+	 * absent.  Keep the same conservative value the A16 path uses. */
+	v = A15_PHY_RD(U3P_USBPHYACR5);
+	v &= ~PA1_RG_USB20_HSTX_SRCTRL_MASK;
+	v |= PA1_RG_USB20_HSTX_SRCTRL_VAL(4U);
+	A15_PHY_WR(U3P_USBPHYACR5, v);
+
+	/* power_on applies props again before entering device mode. */
+	usb_phy_a15_props(sif);
+
+	/* PHY_MODE_USB_DEVICE: FORCE_IDDIG | RG_IDDIG. */
+	v = A15_PHY_RD(U3P_U2PHYDTM1);
+	v |= P2C_FORCE_IDDIG | P2C_RG_IDDIG;
+	A15_PHY_WR(U3P_U2PHYDTM1, v);
+
+	uart_puts_all("[mk] usb a15 phy acr0=0x");
+	uart_puthex64_all(A15_PHY_RD(U3P_USBPHYACR0));
+	uart_puts_all(" acr1=0x");
+	uart_puthex64_all(A15_PHY_RD(U3P_USBPHYACR1));
+	uart_puts_all(" acr5=0x");
+	uart_puthex64_all(A15_PHY_RD(U3P_USBPHYACR5));
+	uart_puts_all(" acr6=0x");
+	uart_puthex64_all(A15_PHY_RD(U3P_USBPHYACR6));
+	uart_puts_all(" dtm0=0x");
+	uart_puthex64_all(A15_PHY_RD(U3P_U2PHYDTM0));
+	uart_puts_all(" dtm1=0x");
+	uart_puthex64_all(A15_PHY_RD(U3P_U2PHYDTM1));
+	uart_puts_all("\r\n");
+
+#undef A15_PHY_RD
+#undef A15_PHY_WR
+}
+#endif
+
 static void usb_phy_init(void)
 {
+#ifdef MK_SOC_MT6789
+	usb_phy_init_a15();
+	return;
+#else
 	volatile uint8_t *sif = (volatile uint8_t *) (uintptr_t) MTK_USB_SIF_BASE;
 	uint32_t efuse_intr_cal;
 	uint32_t intr_cal_tuned;
@@ -1133,6 +1399,7 @@ static void usb_phy_init(void)
 #undef USBPHY_WRITE32
 #undef USBPHY_SET32
 #undef USBPHY_CLR32
+#endif
 }
 
 static void usb_phy_restore(void)
@@ -1143,6 +1410,9 @@ static void usb_phy_restore(void)
 		return;
 	}
 
+#ifdef MK_SOC_MT6789
+	mmio_write32(sif, U2PHY_COM_BASE + U3P_USBPHYACR0, g_usb_phy_saved.acr0);
+#endif
 	mmio_write32(sif, U2PHY_COM_BASE + U3P_USBPHYACR1, g_usb_phy_saved.acr1);
 	mmio_write32(sif, U2PHY_COM_BASE + U3P_USBPHYACR5, g_usb_phy_saved.acr5);
 	mmio_write32(sif, U2PHY_COM_BASE + U3P_USBPHYACR6, g_usb_phy_saved.acr6);
@@ -1247,6 +1517,25 @@ static void usb_clock_init(void)
 {
 	volatile uint8_t *top = (volatile uint8_t *) (uintptr_t) MTK_TOPCKGEN_BASE;
 	volatile uint8_t *infra = (volatile uint8_t *) (uintptr_t) MTK_INFRACFG_AO_BASE;
+#ifdef MK_SOC_MT6789
+	uint32_t mask;
+
+	if (g_usb_clock_saved.valid == 0U) {
+		g_usb_clock_saved.clk_cfg_5 = mmio_read32(top, MTK_CLK_CFG_9);
+		g_usb_clock_saved.ifr2_sta = mmio_read32(infra, MTK_IFRAO2_STA);
+		g_usb_clock_saved.valid = 1U;
+	}
+
+	/* Select parent 0 (tck_26m) and clear pdn to enable the USB clock. */
+	mask = MTK_CLK_CFG_9_USB_TOP_SEL_MASK |
+	       (1U << MTK_CLK_CFG_9_USB_TOP_GATE_BIT);
+	mmio_write32(top, MTK_CLK_CFG_9_CLR, mask);
+	mmio_write32(top, MTK_CLK_CFG_UPDATE1,
+		     (1U << MTK_CLK_CFG_UPDATE1_USB_TOP_SEL_BIT));
+	mmio_write32(infra, MTK_IFRAO2_CLR, (1U << MTK_IFRAO_SSUSB_BIT));
+	(void) mmio_read32(infra, MTK_IFRAO2_STA);
+	uart_puts_all("[mk] usb clock: A15 init\r\n");
+#else
 	uint32_t mask;
 
 	if (g_usb_clock_saved.valid == 0U) {
@@ -1263,6 +1552,7 @@ static void usb_clock_init(void)
 
 	mmio_write32(infra, MTK_IFR2_CLR, (1U << MTK_IFR_ICUSB_BIT));
 	(void) mmio_read32(infra, MTK_IFR2_STA);
+#endif
 }
 
 static void usb_clock_quiesce(void)
@@ -1270,6 +1560,14 @@ static void usb_clock_quiesce(void)
 	volatile uint8_t *top = (volatile uint8_t *) (uintptr_t) MTK_TOPCKGEN_BASE;
 	volatile uint8_t *infra = (volatile uint8_t *) (uintptr_t) MTK_INFRACFG_AO_BASE;
 
+#ifdef MK_SOC_MT6789
+	mmio_write32(top, MTK_CLK_CFG_9_SET,
+		     (1U << MTK_CLK_CFG_9_USB_TOP_GATE_BIT));
+	mmio_write32(top, MTK_CLK_CFG_UPDATE1,
+		     (1U << MTK_CLK_CFG_UPDATE1_USB_TOP_SEL_BIT));
+	mmio_write32(infra, MTK_IFRAO2_SET, (1U << MTK_IFRAO_SSUSB_BIT));
+	(void) mmio_read32(infra, MTK_IFRAO2_STA);
+#else
 	/*
 	 * Undo the clock enables done for stage0 fastboot. Linux should see a
 	 * passive USB block and bring the clocks back up on its own terms.
@@ -1278,12 +1576,45 @@ static void usb_clock_quiesce(void)
 	mmio_write32(top, MTK_CLK_CFG_UPDATE, (1U << MTK_CLK_CFG_UPDATE_USB_TOP_SEL_BIT));
 	mmio_write32(infra, MTK_IFR2_SET, (1U << MTK_IFR_ICUSB_BIT));
 	(void) mmio_read32(infra, MTK_IFR2_STA);
+#endif
 }
 
 static void usb_clock_restore(void)
 {
 	volatile uint8_t *top = (volatile uint8_t *) (uintptr_t) MTK_TOPCKGEN_BASE;
 	volatile uint8_t *infra = (volatile uint8_t *) (uintptr_t) MTK_INFRACFG_AO_BASE;
+#ifdef MK_SOC_MT6789
+	uint32_t cfg;
+	uint32_t sel = MTK_CLK_CFG_9_USB_TOP_SEL_MASK;
+	uint32_t gate = (1U << MTK_CLK_CFG_9_USB_TOP_GATE_BIT);
+	uint32_t icusb = (1U << MTK_IFRAO_SSUSB_BIT);
+
+	if (g_usb_clock_saved.valid == 0U) {
+		usb_clock_quiesce();
+		return;
+	}
+
+	cfg = g_usb_clock_saved.clk_cfg_5;
+	mmio_write32(top, MTK_CLK_CFG_9_CLR, sel);
+	if ((cfg & sel) != 0U) {
+		mmio_write32(top, MTK_CLK_CFG_9_SET, cfg & sel);
+	}
+	if ((cfg & gate) != 0U) {
+		mmio_write32(top, MTK_CLK_CFG_9_SET, gate);
+	} else {
+		mmio_write32(top, MTK_CLK_CFG_9_CLR, gate);
+	}
+	mmio_write32(top, MTK_CLK_CFG_UPDATE1,
+		     (1U << MTK_CLK_CFG_UPDATE1_USB_TOP_SEL_BIT));
+
+	if ((g_usb_clock_saved.ifr2_sta & icusb) != 0U) {
+		mmio_write32(infra, MTK_IFRAO2_SET, icusb);
+	} else {
+		mmio_write32(infra, MTK_IFRAO2_CLR, icusb);
+	}
+	(void) mmio_read32(infra, MTK_IFRAO2_STA);
+	uart_puts_all("[mk] usb clock: A15 restored\r\n");
+#else
 	uint32_t sel = (1U << MTK_CLK_CFG_5_USB_TOP_SEL_BIT);
 	uint32_t gate = (1U << MTK_CLK_CFG_5_USB_TOP_GATE_BIT);
 	uint32_t icusb = (1U << MTK_IFR_ICUSB_BIT);
@@ -1312,6 +1643,7 @@ static void usb_clock_restore(void)
 	}
 	(void) mmio_read32(infra, MTK_IFR2_STA);
 	uart_puts_all("[mk] usb clock: restored\r\n");
+#endif
 }
 
 static void ep_select(volatile uint8_t *base, uint8_t ep)
@@ -3061,9 +3393,18 @@ int mk_stage0_mtk_usb_fastboot_init(void)
 	g_fastboot_pending_action = MK_FASTBOOT_ACTION_NONE;
 
 	/* Preboot CC/USB policy cannot be trusted in stage0; configure it here. */
+#ifdef MK_SOC_MT6789
+	/*
+	 * A15 uses an MT6375 Type-C controller and DTS says VUSB is always-on.
+	 * Stage0 has no validated MT6375/PD driver, so leave the role/CC state
+	 * to the bootloader and only bring up the MUSB clock and TPHY.
+	 */
+	uart_puts_all("[mk] usb A15: skip Type-C/VUSB, clock+TPHY init\r\n");
+#else
 	usb_try_force_typec_sink_sgm7220();
 	usb_wait_typec_attach_sgm7220();
 	usb_enable_vusb33();
+#endif
 	usb_clock_init();
 	for (volatile uint32_t spin = 0; spin < 600000U; spin++) {
 		__asm__ volatile("");
@@ -3122,7 +3463,7 @@ int mk_stage0_mtk_usb_fastboot_init(void)
 	return 0;
 }
 
-static void usb_restore_typec_sink_policy(void)
+static void MK_USB_A16_ONLY usb_restore_typec_sink_policy(void)
 {
 	if (g_tcpc_saved.valid == 0U) {
 		return;
@@ -3182,6 +3523,7 @@ static void usb_platform_restore_saved_state(void)
 		uart_puts_all("[mk] usb phy: no snapshot\r\n");
 	}
 
+#ifndef MK_SOC_MT6789
 	if (g_tcpc_saved.valid != 0U) {
 		usb_restore_typec_sink_policy();
 	} else {
@@ -3193,6 +3535,9 @@ static void usb_platform_restore_saved_state(void)
 	} else {
 		uart_puts_all("[mk] usb vusb33: no snapshot\r\n");
 	}
+#else
+	uart_puts_all("[mk] usb A15: no Type-C/VUSB restore\r\n");
+#endif
 
 	if (g_usb_clock_saved.valid != 0U) {
 		usb_clock_restore();

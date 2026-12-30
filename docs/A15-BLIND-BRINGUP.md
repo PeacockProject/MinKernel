@@ -16,9 +16,14 @@ Implemented:
 - Runtime active-storage selection: a bootable SD card is preferred; the
   existing eMMC path remains the fallback and the only write/BCB medium.
 - A15 profile, boot-image layout, and vendored TWRP `dtb.img`.
-- A15 profile has no verified display/LCM, touch, or USB-fastboot hardware
-  bring-up.  It boots automatically once the Peacock boot/root labels are
-  found instead of entering a silent interactive menu.
+- Blind A15 display support: an S6E8FC3 1080x2340 panel profile and read-only
+  MT6789 OVL L0 framebuffer resolution.  Panel power, DSI, and DSC setup remain
+  bootloader-owned.
+- Blind A15 volume-key support: MT6789 keypad map/init for volume-down and the
+  MT6366 home-key fallback for volume-up.
+- Blind A15 USB-fastboot support: MT6789 USB clock gates, u2phy0 TPHY
+  sequencing, and the MUSB fastboot transport.  Type-C/PD is not implemented.
+- Touch is still not implemented.
 
 Explicitly excluded:
 
@@ -213,11 +218,11 @@ Configuration:
   skipped.  This deliberately avoids inventing a sector number.  A tester who
   derives a real sector number can override `BCB_PARA_LBA` on the make command
   line.
-- A15 boot flow: direct volume-down boot remains; otherwise, when both
-  labels are present and USB fastboot is disabled, the A15 profile auto-boots
-  after discovery.  This is because there is no verified A15 display or
-  USB-fastboot hardware path.  Enabling `HAS_FASTBOOT_USB` removes this
-  auto-boot so the menu/fastboot path can be brought up deliberately.
+- A15 boot flow: direct volume-down boot remains.  The checked-in profile sets
+  `HAS_FASTBOOT_USB := y`, so the A15-only auto-boot block is compiled out and
+  the normal menu/fastboot flow is used.  If a tester disables
+  `HAS_FASTBOOT_USB`, the old A15 auto-boot path returns when both labels are
+  present; that path exists because the display and USB bring-up are blind.
 - A15 Linux placement: the legacy `MK_KERNEL_BASE = 0x49000000` and
   `MK_INITRD_ADDR = 0x50000000` are not safe on A15.  The A15 DTS reserves the
   CCCI dump at `0x4ae3e000-0x4ae7e640` and Samsung secdbg logs at
@@ -229,6 +234,128 @@ Configuration:
   the gzip stage at `0x4C000000` (inside the reserved gap), and keeps the FDT
   copy at `0x54000000`.  That leaves the high-memory window above
   `0x50300000` available for the 256 MiB `ssmr_cma_mem` pool.
+
+## A15 display / OVL (blind)
+
+The A15 boot tag still names `nt36672e_fhdp_dsi_vdo_60hz_jdi_dphy_drv`, but
+the board's vendor panel driver is Samsung S6E8FC3 (`s6e8fc3_a15`).
+
+Source-derived panel data:
+
+| Item | Value |
+| --- | --- |
+| Resolution | 1080x2340 |
+| Modes | 90HS native, 60HS |
+| H porch | 61 / 162 / 34 |
+| V porch (90HS) | 14 / 44 / 2 |
+| V porch (60HS) | 14 / 1244 / 2 |
+| DSI | 4 data lanes, video mode |
+| HS bit rate | 898 Mbps (`MTK,timing,dsi-hs-clk = <898>`) |
+| PHY lpx | `MTK,phy_timcon-lpx = <7>` |
+| DSC | enabled, 2 slices, 540x117 |
+| VDD3 | fixed regulator, GPIO152, active high |
+| VCI | fixed regulator, GPIO21, active high |
+| Reset | GPIO85, DTS `ACTIVE_LOW` |
+| Power-on order | VDD3, 1 ms, VCI, 10 ms, reset high, 10 ms, low, 10 ms, high, 10 ms |
+
+Stage0 does **not** perform that power-on sequence, program the MT6789
+MIPI D-PHY/DSI host, send the S6E8FC3 initialisation commands, or configure
+DSC.  The existing A16 DSI helper is command-mode only and its ILT panel
+backend is never invoked; adding MT6789 video-mode DSC support would be a
+separate, much larger bring-up.
+
+What stage0 does:
+
+- Resolves the A15 panel profile (1080x2340, fb_align 32) for geometry.
+- Stores `449` in `dsi_pll_clock_cmd` because the existing DSI helper expects
+  the half-rate value and doubles it; the current framebuffer-only path does
+  not call that helper.
+- Uses the boot-tag framebuffer resource (`fb_base_l = 0x7e605000`,
+  `vramSize = 0x1be0000`).
+- Reads the MT6789 OVL L0 registers without writing them:
+  - OVL0 `0x14005000`, OVL0_2L `0x14006000`
+  - `SRC_CON = 0x02c`, `L0_ADDR = 0xf40`, `L0_PITCH = 0x044`
+- Selects the active L0 buffer when its address and pitch fit inside the
+  framebuffer resource; otherwise it keeps the FDT base.
+- Draws through the shared `mk_menu` renderer, and mirrors to the other page
+  only when the active pointer is the resource base or base + one page.
+- Never snapshots, restores, or writes OVL registers, and never reads the A16
+  L3/EL2 offsets.
+
+The A15 boot tag has `islcmfound = 1` but `islcm_inited = 0`.  This port
+assumes the bootloader (or an earlier stage) left the panel powered, the DSI
+link running, and OVL scanning the framebuffer.  If `islcm_inited = 0` means
+LK did not light the panel, the menu and boot status will not be visible even
+though the framebuffer and OVL registers look valid.  That is the main
+remaining display risk.
+
+## A15 volume keys (blind)
+
+- Keypad: `kp@10010000`, compatible `mediatek,kp`.
+- DT map: `mediatek,hw-map-num = <72>`, `mediatek,hw-init-map[0] = 114` =
+  `KEY_VOLUMEDOWN`.
+- PMIC keys: `mt6366keys` maps `home` to 115 = `KEY_VOLUMEUP`, and `power`
+  to 116.
+- Stage0 polls `KP_MEM1..5`; bit 0 means pressed.  It uses the A15 property
+  names (not the A16 `kpd-*` names), writes `KP_EN = 1`, and programs a 32 ms
+  debounce (`KP_DEBOUNCE`).  The DT asks for 1024 ms, which is too slow for
+  stage0 polling; 32 ms is a deliberate stage0 choice.
+- Volume-up falls back to the MT6366 home-key status at `TOPSTATUS` bit 3
+  (zero = pressed), the same path the A16 menu already uses.
+- The menu consumes debounced edges in software; no keypad or PMIC interrupt
+  is programmed.
+
+Risks: the keypad matrix may require board-specific `KP_SEL`/scan settings not
+present in the common DTS, and the 32 ms debounce may need tuning if keys
+double-trigger or feel unresponsive.  The A15 home-key bit is from the
+MT6358/MT6366 register layout and has not been checked on hardware.
+
+## A15 USB fastboot (blind)
+
+Source data:
+
+- `usb0@11200000`, compatible `mediatek,mt6789-usb20`; second resource
+  (u2phy0) `0x11f40000`, size `0x700`.
+- TPHY is `generic-tphy-v2`; U2PHY_COM bank offset `0x300`.
+- Clocks: `sys_clk = CLK_IFRAO_SSUSB` (id 34),
+  `ref_clk = CLK_TOP_USB_TOP_SEL` (id 29),
+  `src_clk = CLK_APMIXED_USBPLL` (id 13).
+- `CLK_CFG_9` at `0xa0` (set `0xa4`, clear `0xa8`) owns the USB_TOP mux:
+  field bits 24..25, gate/pdn bit 31; update is `CLK_CFG_UPDATE1` (`0x08`)
+  bit 8.  Parent 0 is 26 MHz.
+- `CLK_IFRAO_SSUSB` is IFRAO2 bit 1; set/clear/status at
+  `0x10001000 + 0xa4/0xa8/0xac`.
+- DT PHY properties: eye-vrt 5, eye-term 5, intr 0x19, rev4 1, rev6 2,
+  rx_sqth 0, discth 0x0a.
+
+Stage0 does:
+
+- Enables parent 0 and the IFRAO2 USB gate, and snapshots/restores both at
+  handoff.
+- Runs the MT6789 `u2_phy_instance_init` / `u2_phy_instance_power_on` /
+  `PHY_MODE_USB_DEVICE` sequence with the DT properties.
+- Reuses the existing MUSB fastboot transport at `0x11200000`.
+- Logs the A15 PHY registers after init (`[mk] usb a15 phy ...`).
+
+Stage0 deliberately does not:
+
+- Drive the A16 SGM7220 Type-C sink logic.  The A15 uses an MT6375 TCPC at
+  I2C5/0x34; no MT6375/PD driver is implemented.
+- Enable MT6357 VUSB33; the A15 DTS describes VUSB as always-on.
+- Run the MT6357 eMMC VEMC power cycle.  The A15 PMIC is MT6366 and the
+  storage path is SD; the A16 helper targets a different PWRAP window.
+- Set up USBPLL; it is assumed bootloader-enabled (the vendor USB clock's
+  `src_clk`).
+
+The A15 fastboot flash path still uses the legacy eMMC write path.  Because
+the MT6357 VEMC cycle is skipped, a variant that needs that cycle to clear eMMC
+power-on write protection will not get it.  SD boot/read is unaffected.
+
+Fastboot enumeration therefore depends on the bootloader leaving the USB role
+switch in device/UFP mode and the CC lines in a state the host will attach to.
+If the gadget never enumerates, the first checks are the bootloader USB role
+state, USBPLL, and the logged TPHY readbacks.  A proper MT6375 TCPC/role-switch
+driver is the next step.  Host mode is not attempted.
 
 ## Blind assumptions and unresolved issues
 
@@ -269,15 +396,17 @@ firmware dump:
 12. **Phoenix reserve fields** are disabled because A15 has no
     `oplusreserve1`/`opporeserve1`; this matches the lack of source evidence
     for an A15 OPPO-style reserve partition.
-13. **Display/touch/fastboot** are intentionally unsupported.  There is no
-    A15 LCM/panel profile or MT6789 USB PHY/Type-C implementation in this
-    tree.  The DTS runtime LCM string is
-    `nt36672e_fhdp_dsi_vdo_60hz_jdi_dphy_drv`, but no panel init data was
-    added.
-14. **A15 menu behavior**: with labels present and USB fastboot disabled, the
-    port auto-boots instead of waiting in a menu that cannot be shown.  If
-    labels are missing it still enters the existing menu fallback, which has
-    no useful USB/display input path on this profile.
+13. **A15 display is framebuffer/OVL-only.**  The panel profile and the OVL L0
+    resolver are present, but stage0 does not power the panel, program the
+    MT6789 DSI host, or configure the S6E8FC3 DSC/panel init.  The display
+    therefore assumes the bootloader already lit the panel and left OVL
+    scanning.  The A15 tag reports `islcm_inited = 0`; if that means LK did
+    not light the panel, the screen stays dark.  Touch remains unsupported.
+14. **A15 menu behavior**: the checked-in profile enables
+    `HAS_FASTBOOT_USB`, so the A15 auto-boot block is compiled out and the
+    menu/fastboot flow runs.  If the panel remains dark, the menu is invisible
+    even though the serial log shows it drawing.  Disabling `HAS_FASTBOOT_USB`
+    restores the old auto-boot path when the Peacock labels are found.
 15. **SD card compatibility** is limited to default-speed 4-bit cards and
     512-byte logical sectors.  No UHS/1.8 V signaling, tuning, or multi-block
     read path is implemented.
@@ -292,10 +421,31 @@ firmware dump:
 18. **A155F vs A155M** differences are not modeled.  They share MT6789 and the
     `a15` family, but no per-model hardware difference was found in the
     sources used.
-19. **Offline charging / auto-boot interaction**: the A15 auto-boot happens
-    before the charger-only branch.  With valid SD labels, inserting a charger
-    boots Linux instead of entering the silent charging screen.  This is a
-    consequence of having no verified A15 display path.
+19. **Offline charging / display**: with USB fastboot enabled, the A15
+    auto-boot no longer runs before the charger-only branch.  Charger-only
+    boots now reach the existing charging screen, but that screen depends on
+    the same unverified framebuffer/OVL path and may be dark.  If fastboot is
+    disabled again, the previous auto-boot-and-skip-charging behavior returns.
+20. **A15 OVL register scope**: only the L0 registers at OVL0/OVL0_2L are
+    used.  The A16 L3/EL2 offsets are neither read nor written.  The active
+    L0 address is accepted only if it fits the boot-tag framebuffer resource;
+    mirroring to the second page is disabled if the OVL pointer is not the
+    resource base or base + one page.  If the bootloader scans a different
+    address, only the active page is drawn.
+21. **A15 volume keys**: keypad hardware code 0 is mapped to volume-down from
+    the DTS, and volume-up comes from the MT6366 home key.  `KP_EN` is set
+    directly and the debounce is shortened to 32 ms.  No keypad IRQ is used,
+    so a key held during the initial poll may not produce an edge until it is
+    released.
+22. **A15 USB clock/PHY**: USBPLL is assumed enabled by the bootloader; only
+    the 26 MHz USB_TOP parent and the IFRAO2 gate are programmed.  The TPHY
+    sequence uses the DT properties and a conservative HS slew fallback (4)
+    instead of the vendor frequency-meter calibration.  Host mode is not
+    attempted.
+23. **A15 Type-C/PD**: no MT6375 TCPC or role-switch driver is present.
+    Fastboot therefore depends on the bootloader leaving UFP/CC state usable.
+    If enumeration fails, check that state and USBPLL before changing the
+    MUSB transport.
 
 ## First hardware checks
 
@@ -314,9 +464,20 @@ firmware dump:
    compare against a stock header-v4 image and add Samsung signing/AVB only
    after obtaining a valid signing path; do not treat the current image as
    stock-signed.
-6. Bring up display and USB fastboot separately.  Enabling
-   `HAS_FASTBOOT_USB` disables the A15 auto-boot path and returns to the
-   normal menu flow.
+6. Check the display logs: `[mk] panel profile=...`, `[mk] a15 ovl: ...`, and
+   `[mk] menu draw ...`.  If the OVL L0 address is inside the framebuffer but
+   the screen is dark, the bootloader did not light the panel; implement
+   S6E8FC3 power-on plus MT6789 DSI/DSC initialisation next.
+7. Check volume-down (MT6789 keypad) and volume-up (MT6366 home key) in the
+   menu.  The UART logs `[mk] menu input` lines.  If volume-down never
+   registers, inspect the `KP_MEM` raw state before changing the map.
+8. Check USB fastboot: `[mk] usb A15: skip Type-C/VUSB, clock+TPHY init` and
+   `[mk] usb a15 phy ...` should appear before a host sees the gadget.  If the
+   gadget does not enumerate, confirm the bootloader left the role in UFP and
+   USBPLL running; no MT6375/PD driver is present.
+9. If display or USB bring-up is too broken to use interactively, rebuild
+   with `HAS_FASTBOOT_USB := n` to restore the A15 auto-boot path (which is
+   also the only way to boot Linux without a working menu).
 
 ## Build and static checks
 
@@ -344,9 +505,9 @@ make DEVICE=a15 -j2
 Fully clean A15 build hashes from this run:
 
 ```text
-out/stage0/mk-kpayload.bin      f1dc2ef7defb0a4f3ae806f4d4fdda31255d4f4367f65089a095c39e5bc99b6c
-out/stage0/mk-kpayload.bin.gz   9f948e47b7edd482ed0cc22b86a514dd1feca5685c8995f27dbe92937e9b3ef0
-out/bootimg/mk-a15-boot.img     edc7d7beb71843680490daa029eac8f0a266678eb4bdae439914f252211fa2b9
+out/stage0/mk-kpayload.bin      bf9a05f8c9fbfd54558e7327404126261f6061e8b87d58d5c0e8e9e8dc20511b
+out/stage0/mk-kpayload.bin.gz   0d6cf3f74f5bfdb3f1f6df5d82f3f86bf1e1652b8800c86effeecfa90fa0dd7b
+out/bootimg/mk-a15-boot.img     ea7a0ab5f0cbcf89d2ce6d46184f8f8b29b396d358fcbd2eb5b8ea4da430a479
 ```
 
 Observed A15 boot image properties from `unpackbootimg`:

@@ -14,9 +14,11 @@ Design goals:
 
 Current status:
 - Boots Linux to OpenRC on OPPO A16 (MT6765/MT6357).
-- Blindly implemented Galaxy A15 4G (MT6789/MT6366) SD-card boot profile;
-  source-reviewed only, with no physical A15 validation.  See
-  `docs/A15-BLIND-BRINGUP.md`.
+- Blindly implemented Galaxy A15 4G (MT6789/MT6366) SD-card boot profile plus
+  framebuffer-only display, volume-key navigation, and USB fastboot;
+  source-reviewed only, with no physical A15 validation.  The A15 display
+  relies on a bootloader-initialised S6E8FC3 panel/OVL, and USB fastboot skips
+  Type-C/PD.  See `docs/A15-BLIND-BRINGUP.md`.
 - Fastboot USB with download, flash, getvar, and `oem` commands.
 - Display driver with DSI panel init, OVL overlay, and boot splash.
 - On-screen fastboot menu with volume/power key navigation.

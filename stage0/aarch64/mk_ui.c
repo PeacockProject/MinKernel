@@ -29,13 +29,38 @@ extern uint64_t read_cntpct_el0(void);
 #define KP_MEM3 0x000cU
 #define KP_MEM4 0x0010U
 #define KP_MEM5 0x0014U
+#define KP_DEBOUNCE 0x0018U
+#define KP_EN 0x0024U
+
+/*
+ * MT6789 (Galaxy A15) keypad node uses mediatek,hw-* property names and maps
+ * hardware code 0 to KEY_VOLUMEDOWN; MT6765/A16 uses the older kpd-* names.
+ * Volume-up is not in the A15 keypad map and comes from the MT6366 home key.
+ */
+#ifdef MK_SOC_MT6789
+#define MK_KEYPAD_HW_MAP_NUM_PROP "mediatek,hw-map-num"
+#define MK_KEYPAD_HW_INIT_MAP_PROP "mediatek,hw-init-map"
+#else
+#define MK_KEYPAD_HW_MAP_NUM_PROP "mediatek,kpd-hw-map-num"
+#define MK_KEYPAD_HW_INIT_MAP_PROP "mediatek,kpd-hw-init-map"
+#endif
 
 /* ------------------------------------------------------------------ */
 /* MediaTek OVL0 overlay plane registers                               */
 /* ------------------------------------------------------------------ */
 
+#ifdef MK_SOC_MT6789
+/*
+ * MT6789 display block.  Only the L0 register offsets have been verified
+ * against the vendor mtk_disp_ovl driver; the A16 L3/EL2 layout below is not
+ * assumed to exist here and must not be written.
+ */
+#define MTK_DISP_OVL0_BASE 0x14005000ULL
+#define MTK_DISP_OVL0_2L_BASE 0x14006000ULL
+#else
 #define MTK_DISP_OVL0_BASE 0x1400b000ULL
 #define MTK_DISP_OVL0_2L_BASE 0x1400c000ULL
+#endif
 #define MTK_DISP_OVL_TRIG 0x010U
 #define MTK_DISP_OVL_SRC_CON 0x02cU
 #define MTK_DISP_OVL_L0_CON 0x030U
@@ -63,6 +88,134 @@ extern uint64_t read_cntpct_el0(void);
 #define MTK_OPPO_A16_WARNBUF_WIDTH 720U
 #define MTK_OPPO_A16_WARNBUF_HEIGHT 101U
 #define MTK_OPPO_A16_WARNBUF_PITCH 1440U
+
+#ifdef MK_SOC_MT6789
+/*
+ * Resolve the framebuffer the bootloader's OVL is actually scanning.  The
+ * A15 boot tag gives us the start and size of the display carveout, but the
+ * OVL may be pointed at either of its two pages.  We only read L0 state and
+ * never reprogram OVL: A15 panel/DSI setup is owned by the bootloader.
+ */
+static void a15_ovl_resolve_fb(volatile uint8_t **fb, uint32_t w, uint32_t h,
+			       uint32_t *stride, uint64_t fb_size)
+{
+	uint64_t base;
+	uint64_t limit;
+	uint32_t src0;
+	uint32_t src2l;
+	uint32_t addr0;
+	uint32_t addr2l;
+	uint32_t pitch0;
+	uint32_t pitch2l;
+	uint32_t s0;
+	uint32_t s2;
+	uint8_t valid0;
+	uint8_t valid2l;
+	uint8_t use;
+
+	if (fb == 0 || *fb == 0 || stride == 0 || w == 0U || h == 0U) {
+		return;
+	}
+
+	base = (uint64_t) (uintptr_t) *fb;
+	limit = base + ((fb_size != 0U) ? fb_size :
+			((uint64_t) (*stride) * (uint64_t) h));
+	src0 = mmio_read32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_SRC_CON);
+	src2l = mmio_read32(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_SRC_CON);
+	addr0 = mmio_read32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L0_ADDR);
+	addr2l = mmio_read32(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_L0_ADDR);
+	pitch0 = mmio_read32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L0_PITCH);
+	pitch2l = mmio_read32(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_L0_PITCH);
+
+	s0 = *stride;
+	if ((pitch0 & 0xffffU) >= (w * 4U) && (pitch0 & 0xffffU) <= (w * 6U)) {
+		s0 = pitch0 & 0xffffU;
+	}
+	s2 = *stride;
+	if ((pitch2l & 0xffffU) >= (w * 4U) && (pitch2l & 0xffffU) <= (w * 6U)) {
+		s2 = pitch2l & 0xffffU;
+	}
+	valid0 = (((uint64_t) addr0 >= base) &&
+		  (((uint64_t) addr0 + ((uint64_t) s0 * (uint64_t) h)) <= limit)) ? 1U : 0U;
+	valid2l = (((uint64_t) addr2l >= base) &&
+		   (((uint64_t) addr2l + ((uint64_t) s2 * (uint64_t) h)) <= limit)) ? 1U : 0U;
+
+	use = 0U;
+	if ((src0 & 0x1U) != 0U && valid0 != 0U) {
+		use = 1U;
+	} else if ((src2l & 0x1U) != 0U && valid2l != 0U) {
+		use = 2U;
+	} else if (valid0 != 0U) {
+		use = 1U;
+	} else if (valid2l != 0U) {
+		use = 2U;
+	}
+
+	if (use == 1U) {
+		*fb = (volatile uint8_t *) (uintptr_t) addr0;
+		*stride = s0;
+	} else if (use == 2U) {
+		*fb = (volatile uint8_t *) (uintptr_t) addr2l;
+		*stride = s2;
+	}
+
+	uart_puts_all("[mk] a15 ovl: src0=0x");
+	uart_puthex64_all(src0);
+	uart_puts_all(" src2l=0x");
+	uart_puthex64_all(src2l);
+	uart_puts_all(" l0=0x");
+	uart_puthex64_all(addr0);
+	uart_puts_all(" l2l=0x");
+	uart_puthex64_all(addr2l);
+	uart_puts_all(" p0=0x");
+	uart_puthex64_all(pitch0);
+	uart_puts_all(" p2l=0x");
+	uart_puthex64_all(pitch2l);
+	uart_puts_all(" use=");
+	uart_puts_all(use == 1U ? "ovl0" : (use == 2U ? "ovl0_2l" : "fdt"));
+	uart_puts_all("\r\n");
+}
+
+/* The A16 renderer mirrors to page 1; on A15 the active OVL page may be page 1
+ * instead, so choose the other page from the resource base.  Only attempt the
+ * mirror when the resolved pointers are those two known pages. */
+static uint8_t a15_fb_mirror_ok(const simplefb_info_t *info, uint64_t page_bytes,
+				volatile uint8_t *fb)
+{
+	uint64_t base;
+
+	if (info == 0 || page_bytes == 0U || info->size < (page_bytes * 2U)) {
+		return 0U;
+	}
+	base = (uint64_t) (uintptr_t) info->addr;
+	if ((uint64_t) (uintptr_t) fb == base ||
+	    (uint64_t) (uintptr_t) fb == (base + page_bytes)) {
+		return 1U;
+	}
+	return 0U;
+}
+
+static volatile uint8_t *a15_second_fb_page(volatile uint8_t *fb, uint64_t page_bytes,
+					     const simplefb_info_t *info)
+{
+	if (info != 0 && (uint64_t) (uintptr_t) fb == (uint64_t) (uintptr_t) info->addr) {
+		return fb + page_bytes;
+	}
+	if (info != 0) {
+		return (volatile uint8_t *) (uintptr_t) info->addr;
+	}
+	return 0;
+}
+
+#define MK_FB_MIRROR_COND(info, page_bytes, fb) \
+	a15_fb_mirror_ok((info), (page_bytes), (fb))
+#define MK_FB_SECOND_PAGE(fb, page_bytes, info) \
+	a15_second_fb_page((fb), (page_bytes), (info))
+#else
+#define MK_FB_MIRROR_COND(info, page_bytes, fb) \
+	((info) != 0 && (info)->size >= ((page_bytes) * 2U))
+#define MK_FB_SECOND_PAGE(fb, page_bytes, info) ((fb) + (page_bytes))
+#endif
 
 #ifndef MK_DEVICE_HAS_FASTBOOT_USB
 #define MK_DEVICE_HAS_FASTBOOT_USB 0
@@ -137,10 +290,20 @@ typedef struct {
 	uint32_t ovl02_l0_addr;
 } mk_stage0_display_ovl_state_t;
 
+#ifndef MK_SOC_MT6789
 static mk_stage0_display_ovl_state_t g_display_ovl_state;
+#endif
 
 void snapshot_display_ovl_state_once(void)
 {
+#ifdef MK_SOC_MT6789
+	/*
+	 * Do not snapshot or restore MT6789 OVL state.  Stage0 never writes
+	 * it, and the A16 L3/EL2 register layout is unverified on this SoC.
+	 */
+	uart_puts_all("[mk] display ovl: A15 read-only (no snapshot)\r\n");
+	return;
+#else
 	mk_stage0_display_ovl_state_t *s = &g_display_ovl_state;
 
 	if (s->valid != 0U) {
@@ -172,10 +335,16 @@ void snapshot_display_ovl_state_once(void)
 	s->ovl02_l0_addr = mmio_read32(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_L0_ADDR);
 	s->valid = 1U;
 	uart_puts_all("[mk] display ovl: snapshot\r\n");
+#endif
 }
 
 void mk_stage0_display_restore_for_linux(void)
 {
+#ifdef MK_SOC_MT6789
+	/* A15 OVL is bootloader-owned and was never modified by stage0. */
+	uart_puts_all("[mk] display ovl: A15 untouched\r\n");
+	return;
+#else
 	mk_stage0_display_ovl_state_t *s = &g_display_ovl_state;
 
 	if (s->valid == 0U) {
@@ -210,6 +379,7 @@ void mk_stage0_display_restore_for_linux(void)
 	mmio_write32(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_TRIG, 1U);
 	mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_TRIG, 1U);
 	uart_puts_all("[mk] display ovl: restored\r\n");
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -281,7 +451,7 @@ void init_menu_buttons_from_fdt(const void *fdt)
 		g_menu_buttons.vol_down_gpio = parse_gpio_pin_from_prop(value, len, MK_STAGE0_GPIO_NONE);
 	}
 
-	if (mk_fdt_find_compatible_prop(fdt, "mediatek,kp", "mediatek,kpd-hw-map-num", &value, &len) &&
+	if (mk_fdt_find_compatible_prop(fdt, "mediatek,kp", MK_KEYPAD_HW_MAP_NUM_PROP, &value, &len) &&
 	    len >= 4U) {
 		map_num = be32_read(value);
 		if (map_num > 72U) {
@@ -289,7 +459,7 @@ void init_menu_buttons_from_fdt(const void *fdt)
 		}
 	}
 	if (map_num != 0U &&
-	    mk_fdt_find_compatible_prop(fdt, "mediatek,kp", "mediatek,kpd-hw-init-map", &value, &len) &&
+	    mk_fdt_find_compatible_prop(fdt, "mediatek,kp", MK_KEYPAD_HW_INIT_MAP_PROP, &value, &len) &&
 	    len >= (map_num * 4U)) {
 		for (i = 0; i < map_num; i++) {
 			uint32_t keycode = be32_read(value + (i * 4U));
@@ -301,6 +471,21 @@ void init_menu_buttons_from_fdt(const void *fdt)
 			}
 		}
 	}
+
+#ifdef MK_SOC_MT6789
+	/*
+	 * The Linux driver leaves the MT6789 keypad disabled until probe and
+	 * programs the DT debounce (1024 ms on A15).  stage0 polls the raw key
+	 * matrix, so enable the block here with a deliberately shorter 32 ms
+	 * debounce instead: long enough to reject contact bounce, short enough
+	 * that the menu reacts in the same key press.
+	 */
+	if (map_num != 0U) {
+		*(volatile uint16_t *) (uintptr_t) (KP_BASE + KP_DEBOUNCE) = 32U;
+		*(volatile uint16_t *) (uintptr_t) (KP_BASE + KP_EN) = 1U;
+		uart_puts_all("[mk] keypad: A15 debounce=32ms en=1\r\n");
+	}
+#endif
 
 	if (g_menu_buttons.vol_up_gpio != MK_STAGE0_GPIO_NONE ||
 	    g_menu_buttons.vol_down_gpio != MK_STAGE0_GPIO_NONE ||
@@ -476,6 +661,9 @@ static uint32_t menu_resolve_fb(const simplefb_info_t *info, uint32_t fallback_w
 	*out_w = w;
 	*out_h = h;
 	*out_stride = stride;
+#ifdef MK_SOC_MT6789
+	a15_ovl_resolve_fb(out_fb, w, h, out_stride, info->size);
+#endif
 	return 1U;
 }
 
@@ -671,8 +859,14 @@ void render_fastboot_menu_overlay(const simplefb_info_t *info,
 	ovl02_src = mmio_read32(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_SRC_CON);
 	ovl_addr = mmio_read32(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_L0_ADDR);
 	ovl0_l0_addr = mmio_read32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L0_ADDR);
+#ifdef MK_SOC_MT6789
+	/* Only the A15 L0 layout is verified; do not probe L3/EL2. */
+	ovl0_l3_addr = 0U;
+	ovl0_el2_addr = 0U;
+#else
 	ovl0_l3_addr = mmio_read32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_ADDR);
 	ovl0_el2_addr = mmio_read32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_EL2_ADDR);
+#endif
 	ovl0_l0_pitch = mmio_read32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L0_PITCH);
 	ovl02_l0_pitch = mmio_read32(MTK_DISP_OVL0_2L_BASE + MTK_DISP_OVL_L0_PITCH);
 	uart_puts_all("[mk] menu draw ovl.l0=0x");
@@ -700,6 +894,7 @@ void render_fastboot_menu_overlay(const simplefb_info_t *info,
 	uart_puthex64_all(ovl02_l0_pitch);
 	uart_puts_all("\r\n");
 	delay_ms_calibrated(3U);
+#ifndef MK_SOC_MT6789
 	if ((ovl0_src & 0x0eU) != 0U) {
 		mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_SRC_CON, 0x1U);
 		mmio_write32(MTK_DISP_OVL0_BASE + MTK_DISP_OVL_L3_CON, 0U);
@@ -737,6 +932,9 @@ void render_fastboot_menu_overlay(const simplefb_info_t *info,
 		uart_puts_all("\r\n");
 		delay_ms_calibrated(3U);
 	}
+#else
+	uart_puts_all("[mk] menu draw: A15 OVL read-only\r\n");
+#endif
 	page_bytes = (uint64_t) stride * h;
 	flush_start = (uintptr_t) (fb + (uint64_t) y0 * stride);
 	flush_len = (uint64_t) box_h * stride;
@@ -789,8 +987,8 @@ void render_fastboot_menu_overlay(const simplefb_info_t *info,
 	uart_puthex64_all(page_bytes * 2U);
 	uart_puts_all("\r\n");
 	delay_ms_calibrated(3U);
-	if (info != 0 && info->size >= (page_bytes * 2U)) {
-		fb_page1 = fb + page_bytes;
+	if (MK_FB_MIRROR_COND(info, page_bytes, fb)) {
+		fb_page1 = MK_FB_SECOND_PAGE(fb, page_bytes, info);
 		menu_draw_dbg_step("p1-fill-bg");
 		{
 			mk_menu_surface_t surf1;
@@ -876,6 +1074,15 @@ void try_direct_link_flip_and_disable_strip(const simplefb_info_t *info,
 	if (info == 0 || info->addr == 0U) {
 		return;
 	}
+
+#ifdef MK_SOC_MT6789
+	/*
+	 * The A15 panel/OVL state belongs to the bootloader.  Relatching page 0
+	 * through the A16 L3/2L path would write unverified registers.
+	 */
+	uart_puts_all("[mk] ovl: A15 read-only, skip relatch\r\n");
+	return;
+#endif
 
 	bpp = bpp_from_format(info->format);
 	w = info->width;
@@ -1516,6 +1723,11 @@ void draw_pattern(const simplefb_info_t *info,
 	if (stride == 0) {
 		stride = w * bpp;
 	}
+#ifdef MK_SOC_MT6789
+	if (bpp == 4U) {
+		a15_ovl_resolve_fb(&fb, w, h, &stride, info->size);
+	}
+#endif
 	frame_bytes = (uint64_t) stride * (uint64_t) h;
 	pages_to_paint = 1U;
 	if (frame_bytes != 0U && info->size >= frame_bytes) {
@@ -1527,6 +1739,14 @@ void draw_pattern(const simplefb_info_t *info,
 			pages_to_paint = 6U;
 		}
 	}
+#ifdef MK_SOC_MT6789
+	/* The resolved pointer may already be the second page; do not paint past
+	 * the two-page resource from there.  The menu renderer will update both
+	 * pages once it starts. */
+	if (fb != (volatile uint8_t *) (uintptr_t) info->addr) {
+		pages_to_paint = 1U;
+	}
+#endif
 	if (bpp == 4U && fallback_width != 0U && fallback_height != 0U &&
 	    w == fallback_width && h == fallback_height) {
 		render_logo_page_rgba(fb, stride, w, h);
